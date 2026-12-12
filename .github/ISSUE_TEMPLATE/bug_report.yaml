@@ -2,6 +2,8 @@ name: Bug Report
 description: File a bug report for Gorgeous Installer.
 title: "[Bug]: "
 labels:
+  - "#01.1 Triage"
+  - "#05.1 Bug Report"
 assignees:
   - Epgenix
 
