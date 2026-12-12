@@ -2,6 +2,8 @@ name: Question
 description: A question about Gorgeous Installer.
 title: "[Question]: "
 labels:
+  - "#01.1 Triage"
+  - "#07 Help Wanted"
 assignees:
   - Epgenix
 
