@@ -3,7 +3,7 @@ description: Suggest a new feature or enhancement for Gorgeous Installer.
 title: "[Feature Request]: "
 labels:
   - "#01.1 Triage"
-  - "#05.1 Bug Report"
+  - "#11.1 Feature Request"
 assignees:
   - Epgenix
 
