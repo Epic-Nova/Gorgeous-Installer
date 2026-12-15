@@ -26,14 +26,11 @@ import (
 	"gorgeous-installer/internal/unreal"
 )
 
-func (g *GUIApp) buildProjectsPanel(win fyne.Window, appendStatus func(string, ...any)) fyne.CanvasObject {
-	appSettings, err := settings.LoadSettings()
-	if err != nil {
-		appSettings = settings.DefaultSettings()
-	}
-
+func (g *GUIApp) buildProjectsPanel(win fyne.Window, appSettings *settings.AppSettings, appendStatus func(string, ...any), openSettings func()) (fyne.CanvasObject, func(string)) {
 	var installBanner fyne.CanvasObject
-	if !appSettings.InstalledNatively {
+	if runtime.GOOS == "windows" {
+		installBanner = container.NewHBox(layout.NewSpacer(), widget.NewButtonWithIcon("Windows integration", theme.SettingsIcon(), openSettings))
+	} else if !appSettings.InstalledNatively {
 		installBtn := widget.NewButtonWithIcon("Install Now", theme.DownloadIcon(), func() {
 			if err := installNatively(appSettings); err != nil {
 				g.showAnimatedDialog("Error", err.Error(), true)
@@ -46,7 +43,7 @@ func (g *GUIApp) buildProjectsPanel(win fyne.Window, appendStatus func(string, .
 			if installBanner != nil {
 				installBanner.Hide()
 			}
-			g.showAnimatedDialog("Success", "Installed for this user. Open Gorgeous Installer from the application menu. Windows file associations can be enabled separately in Settings.", false)
+			g.showAnimatedDialog("Success", "Installed for this user. Open Gorgeous Installer from the application menu.", false)
 		})
 		installBtn.Importance = widget.HighImportance
 
@@ -68,16 +65,27 @@ func (g *GUIApp) buildProjectsPanel(win fyne.Window, appendStatus func(string, .
 	scrollArea := container.NewScroll(projectsGrid)
 
 	var allTiles []*tileWidget
+	header := container.NewVBox()
+	var selectProject func(string)
+	if runtime.GOOS == "windows" {
+		var selected fyne.CanvasObject
+		selected, selectProject = g.projectFileActions()
+		header.Add(selected)
+	}
 
 	refreshBtn := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
 		projectsGrid.Objects = nil
 		projectsGrid.Refresh()
 		allTiles = nil
+		paths := append([]string(nil), appSettings.SearchPaths...)
 		go func() {
-			projects := scanForProjects(appSettings.SearchPaths)
+			projects := scanForProjects(paths)
 			fyne.Do(func() {
 				for _, p := range projects {
 					tileObj, tileW := buildProjectTile(g, win, p, appendStatus, func(selectedTile *tileWidget) {
+						if selectProject != nil {
+							selectProject(p.Path)
+						}
 						for _, t := range allTiles {
 							t.SetSelected(t == selectedTile)
 						}
@@ -94,17 +102,60 @@ func (g *GUIApp) buildProjectsPanel(win fyne.Window, appendStatus func(string, .
 	})
 	refreshBtn.Importance = widget.LowImportance
 
-	header := container.NewVBox(
-		installBanner,
-		container.NewHBox(newGTLabel("Detected Projects:"), layout.NewSpacer(), refreshBtn),
-	)
+	header.Add(installBanner)
+	header.Add(container.NewHBox(newGTLabel("Detected Projects:"), layout.NewSpacer(), refreshBtn))
 
 	body := container.NewBorder(header, nil, nil, nil, scrollArea)
 
 	// Initial load
 	refreshBtn.Tapped(&fyne.PointEvent{})
 
-	return container.NewPadded(body)
+	return container.NewPadded(body), func(path string) {
+		if selectProject == nil {
+			return
+		}
+		for _, t := range allTiles {
+			if t.selected {
+				t.SetSelected(false)
+			}
+		}
+		selectProject(path)
+	}
+}
+
+// Explorer can open a project outside every configured search path. Keep its
+// actions available immediately, independently of the background project scan.
+func (g *GUIApp) projectFileActions() (fyne.CanvasObject, func(string)) {
+	var project string
+	path := widget.NewLabel("")
+	path.Truncation = fyne.TextTruncateEllipsis
+	generate := widget.NewButtonWithIcon("Generate Project Files", theme.DocumentCreateIcon(), func() {
+		g.showProjectTaskModal(project, "", ProjectTaskGenerate)
+	})
+	generate.Importance = widget.HighImportance
+	build := widget.NewButton("Build", func() {
+		g.showProjectTaskModal(project, "", ProjectTaskBuild)
+	})
+	open := widget.NewButton("Open in Unreal Editor", func() {
+		selected := project
+		go func() {
+			if err := unreal.OpenProject(selected); err != nil {
+				fyne.Do(func() { g.showAnimatedDialog("Could not open project", err.Error(), true) })
+			}
+		}()
+	})
+	card := newGTCard("Selected project", "Only build or generate files for projects you trust.",
+		container.NewVBox(path, container.NewHBox(generate, build, open)))
+	card.Hide()
+	return card, func(selected string) {
+		if !strings.EqualFold(filepath.Ext(selected), ".uproject") {
+			card.Hide()
+			return
+		}
+		project = selected
+		path.SetText(selected)
+		card.Show()
+	}
 }
 
 type projectInfo struct {
@@ -137,8 +188,8 @@ func scanForProjects(paths []string) []projectInfo {
 				return nil
 			}
 
-			if strings.HasSuffix(info.Name(), ".uproject") {
-				name := strings.TrimSuffix(info.Name(), ".uproject")
+			if ext := filepath.Ext(info.Name()); strings.EqualFold(ext, ".uproject") {
+				name := strings.TrimSuffix(info.Name(), ext)
 				engineVer, _, _ := unreal.GetEngineVersionFromProject(path)
 
 				dir := filepath.Dir(path)

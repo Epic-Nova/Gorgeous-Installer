@@ -332,6 +332,7 @@ func (r *accentButtonRenderer) Objects() []fyne.CanvasObject { return r.objs }
 
 // GUIApp represents the native GUI application.
 type GUIApp struct {
+	ProjectWindow     bool
 	config            *config.Config
 	recompileOnly     bool
 	waitForPID        int
@@ -697,7 +698,11 @@ func (g *GUIApp) Run() {
 		projectEntry.SetPlaceHolder("Select an empty destination folder…")
 	}
 
+	var showProjectActions func(string)
 	loadProject := func(selected string) {
+		if showProjectActions != nil {
+			showProjectActions(selected)
+		}
 		projectPath = selected
 		lastFingerprint = ""
 		projectEntry.Enable()
@@ -1073,9 +1078,15 @@ func (g *GUIApp) Run() {
 	}
 
 	// New dynamic panels
-	panelObjs[panelProjectMgr] = g.buildProjectsPanel(win, appendStatus)
+	appSettings, loadErr := settings.LoadSettings()
+	if loadErr != nil {
+		appendStatus("Failed to load settings: %v", loadErr)
+		appSettings = settings.DefaultSettings()
+	}
+	panelObjs[panelProjectMgr], showProjectActions = g.buildProjectsPanel(win, appSettings, appendStatus, func() { switchToPanel(panelSettings) })
 	panelObjs[panelPublisher] = g.buildPublisherPanel(win, appendStatus)
-	panelObjs[panelSettings] = g.buildSettingsPanel(win, appendStatus)
+	preferencesPanel := g.buildSettingsPanel(win, appSettings, appendStatus)
+	panelObjs[panelSettings] = preferencesPanel.content
 
 	// Stack all panels; only installer starts visible
 	var panelList []fyne.CanvasObject
@@ -1249,23 +1260,16 @@ func (g *GUIApp) Run() {
 		}
 	}
 
-	appSettings, _ := settings.LoadSettings()
+	if g.ProjectWindow {
+		switchToPanel(panelProjectMgr)
+	}
 	if os.Getenv("GORGEOUS_ALLOW_NETWORK") == "" && appSettings.AllowNetwork {
 		os.Setenv("GORGEOUS_ALLOW_NETWORK", "1")
 	}
 	if !appSettings.NetworkConsentDecided && os.Getenv("GORGEOUS_ALLOW_NETWORK") != "1" && os.Getenv("GORGEOUS_OFFLINE") != "1" {
 		privacyURL, _ := url.Parse("https://epicnova.net/legal/privacy-policy/long")
 		content := container.NewVBox(widget.NewLabel("Allow HTTPS API access for news, catalog and updates?"), widget.NewHyperlink("Privacy policy", privacyURL))
-		dialog.ShowCustomConfirm("Gorgeous API access", "Allow", "Stay offline", content, func(allow bool) {
-			appSettings.AllowNetwork = allow
-			appSettings.NetworkConsentDecided = true
-			if allow {
-				os.Setenv("GORGEOUS_ALLOW_NETWORK", "1")
-			} else {
-				os.Unsetenv("GORGEOUS_ALLOW_NETWORK")
-			}
-			_ = settings.SaveSettings(appSettings)
-		}, g.win)
+		dialog.ShowCustomConfirm("Gorgeous API access", "Allow", "Stay offline", content, preferencesPanel.setNetworkConsent, g.win)
 	}
 
 	// Determine DevMode based on context
@@ -1281,11 +1285,13 @@ func (g *GUIApp) Run() {
 	// The source bin should never get updates when in dev mode
 	skipUpdateCheck := isDev && !appSettings.InstalledNatively
 	if !skipUpdateCheck {
+		installed := appSettings.InstalledNatively
 		go func() {
 			time.Sleep(2 * time.Second) // Wait for boot anim
-			newVer, ok := updater.CheckForUpdates(buildinfo.Version, appSettings.InstalledNatively)
+			newVer, ok := updater.CheckForUpdates(buildinfo.Version, installed)
 			if ok {
 				fyne.Do(func() {
+					preferencesPanel.showUpdate(newVer)
 					g.showUpdateToast(newVer, func() {
 						switchToPanel(panelSettings)
 					})
@@ -1380,7 +1386,12 @@ func (g *GUIApp) Run() {
 		}
 	}()
 
-	playBootSequence(win, iconRes, isPackless, mainShell)
+	if g.ProjectWindow {
+		// Explorer launches should be actionable immediately.
+		win.SetContent(mainShell)
+	} else {
+		playBootSequence(win, iconRes, isPackless, mainShell)
+	}
 	startRoundedWindowStyling(nativeWindow, 32)
 
 	// Check for a previous update error log and show it after the boot sequence
@@ -1456,7 +1467,7 @@ func (g *GUIApp) Run() {
 
 	unreal.KillUBT()
 
-	if (g.recompileOnly || isPackless) && !g.installSucceeded {
+	if !g.ProjectWindow && (g.recompileOnly || isPackless) && !g.installSucceeded {
 		os.Exit(1)
 	}
 }
@@ -3131,7 +3142,7 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 	}
 	if pName == "" {
 		pName = filepath.Base(projectPath)
-		pName = strings.TrimSuffix(pName, ".uproject")
+		pName = strings.TrimSuffix(pName, filepath.Ext(pName))
 	}
 
 	statusLbl := widget.NewLabel("Preparing...")
@@ -3289,12 +3300,16 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 	animIn.Curve = fyne.AnimationEaseOut
 	animIn.Start()
 
-	animRunning := true
-
 	// Auto-scroll detection
 	go func() {
-		for animRunning {
-			time.Sleep(200 * time.Millisecond)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-cancelCtx.Done():
+				return
+			case <-ticker.C:
+			}
 			fyne.Do(func() {
 				if autoScroll && logScroll.Content != nil {
 					maxOffset := logScroll.Content.MinSize().Height - logScroll.Size().Height
@@ -3381,7 +3396,15 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 			err = installer.ProcessZipUpdate(g.installZipPath, projectPath, g.waitForPID)
 		} else if taskType == ProjectTaskAutoLaunch || taskType == ProjectTaskVerifyCompat || taskType == ProjectTaskGenerate {
 			logFn("Generating project files for %s...", pName)
-			err = unreal.GenerateProjectFiles(cancelCtx, projectPath, logFn)
+			mode := settings.ProjectFilesFast
+			if runtime.GOOS == "windows" {
+				if preferences, loadErr := settings.LoadSettings(); loadErr == nil {
+					mode = preferences.ProjectFilesMode
+				} else {
+					logFn("Cannot read project file preferences, using Fast. %v", loadErr)
+				}
+			}
+			err = unreal.GenerateProjectFilesWithMode(cancelCtx, projectPath, mode, logFn)
 		}
 
 		if err == nil && (taskType == ProjectTaskAutoLaunch || taskType == ProjectTaskVerifyCompat || taskType == ProjectTaskBuild) {
@@ -3389,7 +3412,7 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 			err = unreal.BuildProject(cancelCtx, projectPath, logFn)
 		}
 
-		animRunning = false
+		cancelFunc()
 
 		fyne.Do(func() {
 			cancelBtn.Hide()
@@ -3417,7 +3440,11 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 				statusLbl.SetText("Success!")
 				if taskType == ProjectTaskAutoLaunch {
 					logFn("Launching project...")
-					unreal.LaunchUnrealEditorWithFlag(projectPath, "RegenerateProjectFiles")
+					// UBT already generated the files with the selected mode.
+					if err := unreal.OpenProject(projectPath); err != nil {
+						statusLbl.SetText("Failed to launch Unreal Editor: " + err.Error())
+						return
+					}
 					os.Exit(0)
 				} else if taskType == ProjectTaskVerifyCompat {
 					g.installSucceeded = true

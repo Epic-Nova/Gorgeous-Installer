@@ -35,7 +35,26 @@ Uninstall through Windows Installed apps, Settings, or:
 
 Uninstallation removes installer-owned files and registrations. Unrelated files in the selected directory are preserved. If the running installed executable must be removed, a hidden helper waits for that process to exit before deleting it. Close any other running instance that still holds the installed executable.
 
-The installer registers an **Open with** choice for `.uproject` files. Windows may require you to choose it in Default apps; the installer does not alter the protected `UserChoice` key. Association changes are explicit, and restoration preserves a newer user choice.
+## Open a project from Explorer
+
+1. Start the GUI build of Gorgeous Installer and open **Settings → Installer Configuration**.
+2. Select **Open .uproject files in Gorgeous Installer on double-click** if you want to use it for Unreal projects. Choose **Install or repair for this user**. Repair updates the Explorer command for older installations. Use **Save Settings** for later changes.
+3. Choose **Windows Default Apps**. If Windows already has a default, search for `.uproject` and select **Gorgeous Installer**. You can also use **Open with** on a single project.
+4. Double-click a `.uproject`. The **Projects** page shows the file even when its directory is outside your search paths. Choose **Generate Project Files**, **Build** or **Open in Unreal Editor**. Opening the installer alone starts none of these tasks.
+
+Installation registers the app under your Windows account. The checkbox controls the base file association. Windows may require confirmation of the effective default. To switch back, clear the checkbox and save, then choose the desired app in Windows Default Apps if needed. The installer leaves Windows' protected `UserChoice` intact and preserves a newer application choice.
+
+## Choose a generation mode
+
+Use **Settings → Installer Configuration → Generate Project Files** and save. These modes affect Windows project generation only. Fast also applies when upgrading from a version that had no mode setting.
+
+| Mode | Scope | Additional UBT flags |
+| --- | --- | --- |
+| **Fast** (default) | Current project and host platform, keeping IntelliSense | `-CurrentPlatform` |
+| **Minimal** | Current platform, omitting IntelliSense data and Shipping and Test configurations | `-CurrentPlatform -NoIntelliSense -NoShippingConfigs` |
+| **Full** | Include engine projects and the platforms selected by UBT | `-engine` |
+
+All modes use `-game`. The generator runs directly from the selected engine, so it also works for projects without Gorgeous Core. Open the logs to check the selected mode and elapsed time. Regenerate in Fast or Full to restore IntelliSense after Minimal. Only generate or build trusted projects because Unreal can execute the project's build rules.
 
 ## Window movement and project selection
 

@@ -8,6 +8,13 @@ import (
 	"runtime"
 )
 
+// Project file modes are stored as stable values independent of UI labels.
+const (
+	ProjectFilesFast    = "fast"
+	ProjectFilesMinimal = "minimal"
+	ProjectFilesFull    = "full"
+)
+
 // AppSettings holds the persistent configuration for the Gorgeous Installer.
 type AppSettings struct {
 	AllowNetwork          bool     `json:"allowNetwork"`
@@ -15,6 +22,7 @@ type AppSettings struct {
 	SearchPaths           []string `json:"searchPaths"`
 	LocalBinPath          string   `json:"localBinPath"`
 	InstalledNatively     bool     `json:"installedNatively"`
+	ProjectFilesMode      string   `json:"projectFilesMode"`
 	UprojectAssociated    bool     `json:"uprojectAssociated"`
 	PrevUprojectCommand   string   `json:"prevUprojectCommand"`
 	DevMode               bool     `json:"devMode"`
@@ -49,6 +57,7 @@ func DefaultSettings() *AppSettings {
 		SearchPaths:         []string{},
 		LocalBinPath:        localBin,
 		InstalledNatively:   false,
+		ProjectFilesMode:    ProjectFilesFast,
 		UprojectAssociated:  false,
 		PrevUprojectCommand: "",
 		DevMode:             false,
@@ -79,6 +88,12 @@ func LoadSettings() (*AppSettings, error) {
 	settings := DefaultSettings()
 	if err := json.Unmarshal(data, settings); err != nil {
 		return settings, fmt.Errorf("failed to parse settings file: %w", err)
+	}
+
+	switch settings.ProjectFilesMode {
+	case ProjectFilesFast, ProjectFilesMinimal, ProjectFilesFull:
+	default:
+		settings.ProjectFilesMode = ProjectFilesFast
 	}
 
 	// Update InstalledNatively based on actual presence

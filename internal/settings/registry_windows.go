@@ -4,17 +4,27 @@ package settings
 
 import (
 	"fmt"
-	"golang.org/x/sys/windows/registry"
 	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/windows/registry"
+	"gorgeous-installer/internal/selfinstall"
 )
 
-const installerProgID = "GorgeousInstaller.ProjectFile"
+const installerProgID = selfinstall.ProjectProgID
 
 // UserChoice is deliberately untouched. Modern Windows users choose their
 // effective default through Windows Settings; this updates the per-user base
 // association only after an explicit choice in the installer.
 func UpdateRegistryAssociation(settings *AppSettings) error {
-	return updateRegistryAssociationAt(settings, "Software\\Classes")
+	if settings != nil && !settings.UprojectAssociated && settings.PrevUprojectCommand == "" {
+		return nil
+	}
+	if err := updateRegistryAssociationAt(settings, "Software\\Classes"); err != nil {
+		return err
+	}
+	selfinstall.NotifyAssociationChanged()
+	return nil
 }
 func registryDefault(path string) (string, error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
@@ -50,19 +60,30 @@ func updateRegistryAssociationAt(settings *AppSettings, classesRoot string) erro
 	}
 	if settings.UprojectAssociated {
 		executable := NativeExecutablePath(settings)
-		if info, err := os.Stat(executable); err != nil || !info.Mode().IsRegular() {
+		if info, err := os.Stat(executable); !filepath.IsAbs(executable) || err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("install Gorgeous Installer for this user before registering its file association")
 		}
-		if settings.PrevUprojectCommand == "" {
-			settings.PrevUprojectCommand = current
+		if settings.PrevUprojectCommand != "" && current != installerProgID {
+			// A later application choice wins over an unrelated settings save.
+			settings.PrevUprojectCommand = ""
+			settings.UprojectAssociated = false
+			return nil
+		}
+		previous := settings.PrevUprojectCommand
+		if previous == "" {
+			previous = current
 			if current == "" || current == installerProgID {
-				settings.PrevUprojectCommand = "Unreal.ProjectFile"
+				previous = "Unreal.ProjectFile"
 			}
 		}
-		if err := setRegistryDefault(classesRoot+"\\"+installerProgID+"\\shell\\open\\command", "\""+executable+"\" \"%1\""); err != nil {
+		if err := setRegistryDefault(classesRoot+"\\"+installerProgID+"\\shell\\open\\command", selfinstall.ProjectOpenCommand(executable)); err != nil {
 			return err
 		}
-		return setRegistryDefault(path, installerProgID)
+		if err := setRegistryDefault(path, installerProgID); err != nil {
+			return err
+		}
+		settings.PrevUprojectCommand = previous
+		return nil
 	}
 	if settings.PrevUprojectCommand != "" {
 		// Another application or the user may have changed it since our opt-in.

@@ -59,6 +59,24 @@ func InstallNative(appSettings *AppSettings, version string) error {
 		return err
 	}
 	appSettings.InstalledNatively = isInstalledNativelyAt(appSettings.LocalBinPath)
+	if err := SaveIntegration(appSettings); err != nil {
+		return fmt.Errorf("installed to %s but could not save the Windows integration: %w", appSettings.LocalBinPath, err)
+	}
+	return nil
+}
+
+// SaveIntegration applies the user's explicit association choice to an owned
+// installation only. Saving unrelated preferences never claims project files.
+func SaveIntegration(appSettings *AppSettings) error {
+	if appSettings == nil {
+		return fmt.Errorf("installer settings are unavailable")
+	}
+	if runtime.GOOS == "windows" && appSettings.UprojectAssociated && !NativeInstallationPresent(appSettings) {
+		return fmt.Errorf("use Install or repair for this user before enabling double-click for .uproject files")
+	}
+	if err := UpdateRegistryAssociation(appSettings); err != nil {
+		return err
+	}
 	return SaveSettings(appSettings)
 }
 

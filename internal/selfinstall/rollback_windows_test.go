@@ -62,6 +62,13 @@ func shellValueSnapshot(t *testing.T, p windowsPlatform) map[registryTarget]regi
 		targets = append(targets, registryTarget{p.uninstall, name})
 	}
 	targets = append(targets, registryTarget{p.project, ""}, registryTarget{p.project + "\\shell\\open\\command", ""}, registryTarget{p.project[:strings.LastIndex(p.project, "\\")] + "\\.uproject\\OpenWithProgids", "GorgeousInstaller.ProjectFile"})
+	targets = append(targets,
+		registryTarget{p.registeredApps(), appName},
+		registryTarget{p.capabilities(), "ApplicationName"},
+		registryTarget{p.capabilities(), "ApplicationDescription"},
+		registryTarget{p.capabilities(), "ApplicationIcon"},
+		registryTarget{p.capabilities() + "\\FileAssociations", ".uproject"},
+	)
 	for _, target := range targets {
 		state, err := readRegistryValue(target.path, target.name)
 		if err != nil {
@@ -95,6 +102,14 @@ func TestWindowsNewInstallRollsBackEveryPublicationStage(t *testing.T) {
 				}
 			}
 			assertShellValues(t, before)
+			for _, path := range []string{shell.project, shell.capabilities(), shell.registeredApps()} {
+				if key, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE); err != registry.ErrNotExist {
+					if err == nil {
+						key.Close()
+					}
+					t.Errorf("expected new shell key %s to be removed during rollback, got %v", path, err)
+				}
+			}
 		})
 	}
 }

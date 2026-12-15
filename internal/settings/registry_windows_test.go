@@ -3,12 +3,13 @@
 package settings
 
 import (
-	"golang.org/x/sys/windows/registry"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestWindowsAssociationRestoresOnlyItsOwnChoice(t *testing.T) {
@@ -21,7 +22,10 @@ func TestWindowsAssociationRestoresOnlyItsOwnChoice(t *testing.T) {
 		}
 		_ = registry.DeleteKey(registry.CURRENT_USER, "Software\\EpicNova\\SettingsAssociationValidation")
 	})
-	directory := t.TempDir()
+	directory := filepath.Join(t.TempDir(), "Gorgeous Installer ü")
+	if err := os.MkdirAll(directory, 0755); err != nil {
+		t.Fatal(err)
+	}
 	settings := DefaultSettings()
 	settings.LocalBinPath = directory
 	if err := os.WriteFile(filepath.Join(directory, "gorgeous-installer.exe"), []byte("fixture"), 0755); err != nil {
@@ -37,6 +41,10 @@ func TestWindowsAssociationRestoresOnlyItsOwnChoice(t *testing.T) {
 	}
 	if settings.PrevUprojectCommand != previous {
 		t.Fatal("previous association was truncated")
+	}
+	want := "\"" + NativeExecutablePath(settings) + "\" -gui -project \"%1\""
+	if got, err := registryDefault(classes + "\\" + installerProgID + "\\shell\\open\\command"); err != nil || got != want {
+		t.Fatalf("unexpected open command %q, want %q (%v)", got, want, err)
 	}
 	settings.UprojectAssociated = false
 	if err := updateRegistryAssociationAt(settings, classes); err != nil {
@@ -58,5 +66,18 @@ func TestWindowsAssociationRestoresOnlyItsOwnChoice(t *testing.T) {
 	}
 	if got, _ := registryDefault(classes + "\\.uproject"); got != "Newer.Application" {
 		t.Fatal("a newer user/application choice was overwritten")
+	}
+	settings.UprojectAssociated = true
+	if err := updateRegistryAssociationAt(settings, classes); err != nil {
+		t.Fatal(err)
+	}
+	if err := setRegistryDefault(classes+"\\.uproject", "Other.Application"); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateRegistryAssociationAt(settings, classes); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := registryDefault(classes + "\\.uproject"); got != "Other.Application" || settings.UprojectAssociated || settings.PrevUprojectCommand != "" {
+		t.Fatal("saving unrelated settings reclaimed a changed default")
 	}
 }

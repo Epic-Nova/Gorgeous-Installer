@@ -2,14 +2,13 @@
 
 Because the Gorgeous Installer is designed to handle so many different entry points seamlessly, it operates through several distinct **Execution Modes**. Here is a comprehensive guide to every mode the installer supports, how it is triggered, and its intended use case.
 
-## 1. Auto-Build Mode (Focus Mode)
-**How it triggers:** By opening a `.uproject` through Gorgeous Installer's registered file association or project workflow. On Windows the app registers an Open with choice; making it the default may require explicit selection in Windows Default apps.
+## 1. Windows project window
 
-**Behavior:**
-Bypasses the main installer dashboard completely. It evaluates the Unreal project, detects if the binaries are missing or outdated, and instantly opens a dark, centered "Focus Mode" compilation modal. Once compilation finishes successfully, it automatically launches the Unreal Engine Editor and closes itself.
+Opening a `.uproject` through the registered Windows handler or by passing the file as the sole argument opens **Projects** in the standalone installer. The selected file is shown even outside the configured search folders. Existing project binaries do not change this behavior.
 
-**Use Case:**
-Day-to-day frictionless workflow for the development team. Developers never have to manually run `GenerateProjectFiles` or open an IDE (like Visual Studio/Rider) to compile—they just double-click the `.uproject` file and the installer flawlessly handles the rest.
+Choose **Generate Project Files** to run UBT using the saved mode, **Build** to compile, or **Open in Unreal Editor** to launch the project. See [Windows integration and generation modes](Windows.md#open-a-project-from-explorer).
+
+The direct launch workflow with `-project` alone retains the previous binary check. When binaries are missing, it can generate files and build before opening Unreal.
 
 ---
 
@@ -17,7 +16,7 @@ Day-to-day frictionless workflow for the development team. Developers never have
 **How it triggers:** Automatically activates if your `config.json` doesn't include any pre-compiled versions in the `availableVersions` array.
 
 **Behavior:**
-Changes the main installer UI to a simplified "Plugin Recompiler" screen. If a project is selected (or passed as an argument), it immediately triggers an automatic compilation of the plugin source code.
+Changes the main installer UI to a simplified "Plugin Recompiler" screen. Selecting a project in the GUI prepares it for recompilation. The Windows Explorer handler opens the project window and waits for an action.
 
 **Use Case:**
 Distributing plugin source and compiling locally against a supported installed engine. Source compatibility and Unreal toolchain requirements still apply; source delivery does not guarantee compatibility with every engine version.

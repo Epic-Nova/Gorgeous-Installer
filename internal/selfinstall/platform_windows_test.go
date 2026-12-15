@@ -5,7 +5,6 @@ package selfinstall
 import (
 	"context"
 	"encoding/json"
-	"golang.org/x/sys/windows/registry"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +13,29 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
+
+func assertProjectHandler(t *testing.T, shell windowsPlatform, executable string) {
+	t.Helper()
+	for _, entry := range []struct{ path, name, want string }{
+		{shell.project + "\\shell\\open\\command", "", "\"" + executable + "\" -gui -project \"%1\""},
+		{shell.registeredApps(), "Gorgeous Installer", shell.capabilities()},
+		{shell.capabilities() + "\\FileAssociations", ".uproject", "GorgeousInstaller.ProjectFile"},
+		{shell.capabilities(), "ApplicationIcon", "\"" + executable + "\",0"},
+	} {
+		key, err := registry.OpenKey(registry.CURRENT_USER, entry.path, registry.QUERY_VALUE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := key.GetStringValue(entry.name)
+		key.Close()
+		if err != nil || got != entry.want {
+			t.Errorf("registration %s/%s = %q, want %q (%v)", entry.path, entry.name, got, entry.want, err)
+		}
+	}
+}
 
 func TestWindowsNativeShellInstallAndUninstall(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "profile space ' unicode ü")
@@ -45,6 +66,7 @@ func TestWindowsNativeShellInstallAndUninstall(t *testing.T) {
 	if !IsInstalled(result.Directory) {
 		t.Fatal("installed record/executable not detected")
 	}
+	assertProjectHandler(t, shell, result.Executable)
 	if _, err := runPowerShell("$s=New-Object -ComObject WScript.Shell; $l=$s.CreateShortcut(" + quotePS(shell.shortcut()) + "); if($l.TargetPath -ne " + quotePS(result.Executable) + " -or $l.Arguments -ne '--gui'){throw 'shortcut target/arguments do not match'}"); err != nil {
 		t.Fatal(err)
 	}
@@ -129,10 +151,21 @@ func TestWindowsNativeShellInstallAndUninstall(t *testing.T) {
 	if location != moved.Directory {
 		t.Fatal("moved installation registration changed")
 	}
+	assertProjectHandler(t, shell, moved.Executable)
 	if _, err := runPowerShell("$s=New-Object -ComObject WScript.Shell; if($s.CreateShortcut(" + quotePS(shell.shortcut()) + ").TargetPath -ne " + quotePS(moved.Executable) + "){throw 'moved shortcut was removed or changed'}"); err != nil {
 		t.Fatal(err)
 	}
 	runUninstaller(moved.Directory)
+	for _, entry := range []registryTarget{
+		{shell.project + "\\shell\\open\\command", ""},
+		{shell.capabilities() + "\\FileAssociations", ".uproject"},
+		{shell.registeredApps(), appName},
+		{associationKey + "\\OpenWithProgids", ProjectProgID},
+	} {
+		if state, err := readRegistryValue(entry.path, entry.name); err != nil || state.exists {
+			t.Errorf("registration still present at %s/%s (%v)", entry.path, entry.name, err)
+		}
+	}
 	if _, err := os.Stat(shell.shortcut()); !os.IsNotExist(err) {
 		t.Fatalf("Start shortcut was not removed: %v", err)
 	}

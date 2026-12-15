@@ -19,7 +19,21 @@ import (
 )
 
 const uninstallKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GorgeousInstaller"
-const projectKey = "Software\\Classes\\GorgeousInstaller.ProjectFile"
+const ProjectProgID = "GorgeousInstaller.ProjectFile"
+const projectKey = "Software\\Classes\\" + ProjectProgID
+const appName = "Gorgeous Installer"
+
+// ProjectOpenCommand must select the GUI explicitly. A bare project path also
+// has a command-line open/build mode and may otherwise skip the installer.
+func ProjectOpenCommand(executable string) string {
+	return quoteCommand(executable) + " -gui -project \"%1\""
+}
+
+// NotifyAssociationChanged refreshes Explorer's cached file associations.
+func NotifyAssociationChanged() {
+	const shcneAssocChanged = 0x08000000
+	windows.NewLazySystemDLL("shell32.dll").NewProc("SHChangeNotify").Call(shcneAssocChanged, 0, 0, 0)
+}
 
 type windowsPlatform struct{ programs, uninstall, project, settings string }
 
@@ -60,8 +74,17 @@ func runPowerShell(script string) ([]byte, error) {
 func (p windowsPlatform) shortcut() string {
 	return filepath.Join(p.programs, "Gorgeous Installer.lnk")
 }
+func (p windowsPlatform) registeredApps() string {
+	return filepath.Dir(filepath.Dir(p.project)) + "\\RegisteredApplications"
+}
+func (p windowsPlatform) capabilities() string { return p.project + "\\Capabilities" }
+
 func (p windowsPlatform) publish(result Result, version string) (func() error, error) {
-	return p.publishWithFault(result, version, nil)
+	undo, err := p.publishWithFault(result, version, nil)
+	if err == nil && p.project == projectKey {
+		NotifyAssociationChanged()
+	}
+	return undo, err
 }
 func (p windowsPlatform) publishWithFault(result Result, version string, fault func(string) error) (func() error, error) {
 	transaction, err := newShellTransaction(p.uninstall)
@@ -116,30 +139,30 @@ func (p windowsPlatform) publishInto(result Result, version string, transaction 
 	if err := checkpoint("uninstall"); err != nil {
 		return err
 	}
-	command, err := transaction.createKey(p.project + "\\shell\\open\\command")
-	if err != nil {
-		return err
-	}
-	defer command.Close()
-	if err := transaction.setString(command, p.project+"\\shell\\open\\command", "", quoteCommand(result.Executable)+" \"%1\""); err != nil {
-		return err
-	}
-	friendly, err := transaction.createKey(p.project)
-	if err != nil {
-		return err
-	}
-	defer friendly.Close()
-	if err := transaction.setString(friendly, p.project, "", "Gorgeous Installer"); err != nil {
-		return err
-	}
-	openWithPath := p.project[:strings.LastIndex(p.project, "\\")] + "\\.uproject\\OpenWithProgids"
-	openWith, err := transaction.createKey(openWithPath)
-	if err != nil {
-		return err
-	}
-	defer openWith.Close()
-	if err := transaction.setString(openWith, openWithPath, "GorgeousInstaller.ProjectFile", ""); err != nil {
-		return err
+	// Advertise the same ProgID in Explorer's Open with menu and Default apps.
+	// The user chooses their default in Windows. Keep capabilities under the
+	// owned ProgID so uninstall and transaction rollback remove them together.
+	// Write child keys first so creating them cannot invalidate the parent
+	// timestamps that the rollback transaction uses to detect outside edits.
+	for _, entry := range []struct{ path, name, value string }{
+		{p.project + "\\shell\\open\\command", "", ProjectOpenCommand(result.Executable)},
+		{filepath.Dir(p.project) + "\\.uproject\\OpenWithProgids", ProjectProgID, ""},
+		{p.capabilities() + "\\FileAssociations", ".uproject", ProjectProgID},
+		{p.capabilities(), "ApplicationName", appName},
+		{p.capabilities(), "ApplicationDescription", "Open Unreal Engine projects and generate project files."},
+		{p.capabilities(), "ApplicationIcon", values["DisplayIcon"]},
+		{p.project, "", appName},
+		{p.registeredApps(), appName, p.capabilities()},
+	} {
+		k, err := transaction.createKey(entry.path)
+		if err != nil {
+			return err
+		}
+		err = transaction.setString(k, entry.path, entry.name, entry.value)
+		k.Close()
+		if err != nil {
+			return err
+		}
 	}
 	return checkpoint("complete")
 }
@@ -154,13 +177,22 @@ func (p windowsPlatform) remove(Result) error {
 	if err := os.Remove(p.shortcut()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	openWithPath := p.project[:strings.LastIndex(p.project, "\\")] + "\\.uproject\\OpenWithProgids"
-	if key, err := registry.OpenKey(registry.CURRENT_USER, openWithPath, registry.SET_VALUE); err == nil {
-		_ = key.DeleteValue("GorgeousInstaller.ProjectFile")
-		key.Close()
+	for _, entry := range []struct{ path, name, value string }{
+		{filepath.Dir(p.project) + "\\.uproject\\OpenWithProgids", ProjectProgID, ""},
+		{p.registeredApps(), appName, p.capabilities()},
+	} {
+		if key, err := registry.OpenKey(registry.CURRENT_USER, entry.path, registry.QUERY_VALUE|registry.SET_VALUE); err == nil {
+			if value, _, err := key.GetStringValue(entry.name); err == nil && value == entry.value {
+				_ = key.DeleteValue(entry.name)
+			}
+			info, err := key.Stat()
+			key.Close()
+			if err == nil && info.ValueCount == 0 && info.SubKeyCount == 0 {
+				_ = removeKey(entry.path)
+			}
+		}
 	}
-	_ = removeKey(openWithPath)
-	for _, path := range []string{p.uninstall, p.project + "\\shell\\open\\command", p.project + "\\shell\\open", p.project + "\\shell", p.project} {
+	for _, path := range []string{p.uninstall, p.capabilities() + "\\FileAssociations", p.capabilities(), p.project + "\\shell\\open\\command", p.project + "\\shell\\open", p.project + "\\shell", p.project} {
 		if err := removeKey(path); err != nil {
 			return err
 		}
@@ -180,6 +212,7 @@ func (p windowsPlatform) uninstallScript(result Result) string {
 		"if((Test-Path -LiteralPath $association) -and (Get-Item -LiteralPath $association).GetValue('') -eq 'GorgeousInstaller.ProjectFile'){$previous='Unreal.ProjectFile';if($preferences -and $preferences.prevUprojectCommand){$previous=$preferences.prevUprojectCommand};Set-Item -LiteralPath $association -Value $previous}\r\n" +
 		"if($preferences){$preferences|Add-Member -NotePropertyName uprojectAssociated -NotePropertyValue $false -Force;$preferences|Add-Member -NotePropertyName prevUprojectCommand -NotePropertyValue '' -Force;$preferences|Add-Member -NotePropertyName installedNatively -NotePropertyValue $false -Force;[IO.File]::WriteAllText($config,($preferences | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))}\r\n" +
 		"$openWith=" + quotePS("HKCU:\\"+p.project[:strings.LastIndex(p.project, "\\")]+"\\.uproject\\OpenWithProgids") + "\r\nif(Test-Path -LiteralPath $openWith){Remove-ItemProperty -LiteralPath $openWith -Name 'GorgeousInstaller.ProjectFile' -ErrorAction SilentlyContinue;$key=Get-Item -LiteralPath $openWith;if($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0){Remove-Item -LiteralPath $openWith}}\r\n" +
+		"$apps=" + quotePS("HKCU:\\"+p.registeredApps()) + "\r\nif((Test-Path -LiteralPath $apps) -and (Get-Item -LiteralPath $apps).GetValue(" + quotePS(appName) + ") -eq " + quotePS(p.capabilities()) + "){Remove-ItemProperty -LiteralPath $apps -Name " + quotePS(appName) + "}\r\n" +
 		"foreach($key in @(" + quotePS("HKCU:\\"+p.uninstall) + "," + quotePS("HKCU:\\"+p.project) + ")){if(Test-Path -LiteralPath $key){Remove-Item -LiteralPath $key -Recurse -Force}}\r\n}\r\n" +
 		"foreach($file in @(" + quotePS(filepath.Join(result.Directory, manifestName)) + "," + quotePS(filepath.Join(result.Directory, "uninstall-gorgeous.ps1")) + ")){if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file -Force}}\r\n" +
 		"$directory=" + quotePS(result.Directory) + "\r\nif((Test-Path -LiteralPath $directory) -and @(Get-ChildItem -LiteralPath $directory -Force).Count -eq 0){Remove-Item -LiteralPath $directory}\r\n" +

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"gorgeous-installer/internal/buildinfo"
@@ -30,8 +31,19 @@ type cliOptions struct {
 	ReopenProject       bool
 	VerifyCompatibility bool
 	ExplicitCLIArg      bool
+	ProjectWindow       bool
 	AutoBuildProject    bool
 	RegenerateProject   bool
+}
+
+// Both the registered command and Explorer's "Open with" fallback must open
+// the selected project in the installer, even if editor binaries already exist.
+func opensProjectWindow(platform string, opts cliOptions, gui, singleFile bool) bool {
+	return platform == "windows" && (gui || singleFile) && strings.EqualFold(filepath.Ext(opts.ProjectPath), ".uproject") &&
+		!opts.ExplicitCLIArg && !opts.ValidateSHA && !opts.VerifyCompatibility && !opts.RegenerateProject &&
+		!opts.RecompileOnly && !opts.ReopenProject && opts.WaitForPID == 0 && opts.InstallZip == "" &&
+		opts.InstallAction == "" && opts.PackType == "" && opts.PackVersion == "" && opts.EngineVersion == "" &&
+		opts.SourceDir == "" && opts.ManifestSHA == ""
 }
 
 func main() {
@@ -128,6 +140,13 @@ func main() {
 		opts.ProjectPath = strings.TrimSpace(flag.Arg(0))
 	}
 
+	// Selecting a project must not repair manifests, start a build or launch Unreal.
+	if !config.IsExamplePack(cfg.PackType) && opensProjectWindow(runtime.GOOS, opts, *guiMode, flag.NArg() == 1 && flag.NFlag() == 0) {
+		opts.ProjectWindow = true
+		runGUIMode(cfg, opts)
+		return
+	}
+
 	if opts.ProjectPath != "" && !config.IsExamplePack(cfg.PackType) && !config.IsExamplePack(opts.PackType) {
 		unreal.RecreateMissingManifests(opts.ProjectPath)
 	}
@@ -166,7 +185,7 @@ func main() {
 		return
 	}
 
-	// Double-click or open-with behavior: if the only arg is a .uproject file
+	// Preserve direct project launching outside the Windows shell integration.
 	if opts.ProjectPath != "" && strings.HasSuffix(strings.ToLower(opts.ProjectPath), ".uproject") &&
 		!config.IsExamplePack(cfg.PackType) && opts.PackType == "" && opts.InstallAction == "" && !opts.RecompileOnly && !opts.VerifyCompatibility {
 
@@ -361,6 +380,7 @@ func runGUIMode(cfg *config.Config, opts cliOptions) {
 	fmt.Println("Starting installer in GUI mode...")
 	app := ui.NewGUIApp(cfg, opts.RecompileOnly, opts.WaitForPID, opts.ReopenProject, opts.AutoBuildProject, opts.VerifyCompatibility, opts.InstallZip, opts.RegenerateProject)
 	app.ProjectPath = opts.ProjectPath
+	app.ProjectWindow = opts.ProjectWindow
 	app.Run()
 }
 
