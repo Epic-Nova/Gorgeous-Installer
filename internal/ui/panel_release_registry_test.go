@@ -5,7 +5,10 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +17,7 @@ import (
 	"fyne.io/fyne/v2/test"
 	aeszip "github.com/yeka/zip"
 	"gorgeous-installer/internal/api"
+	"gorgeous-installer/internal/publishing"
 )
 
 func releaseZIPFixture(t *testing.T, plugin bool) []byte {
@@ -111,6 +115,17 @@ func TestPublisherAllReleaseTypesReachEveryOperation(t *testing.T) {
 				if public != (plan.upload.Version == "") {
 					t.Fatal("incorrect storage version")
 				}
+				if public {
+					dir := "examples"
+					if kind == "demo" {
+						dir = "demos"
+					} else if kind == "encrypted-plugin" {
+						dir = "plugins"
+					}
+					if want := "public/" + dir + "/GorgeousCore/" + filepath.Base(file); plan.keys[0] != want {
+						t.Fatalf("destination %s, expected %s", plan.keys[0], want)
+					}
+				}
 			})
 		}
 	}
@@ -119,6 +134,56 @@ func TestPublisherAllReleaseTypesReachEveryOperation(t *testing.T) {
 	}
 	if _, err := planReleaseFiles(deliveryInput{"integration-pack", path, "Sample", "v1", ""}, true); err == nil {
 		t.Fatal("integration without ID accepted")
+	}
+}
+
+func TestPreparedInventoryPreviewsPublicFoldersAndExampleSubtypes(t *testing.T) {
+	t.Setenv("GORGEOUS_OFFLINE", "1")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "release.json")
+	release := publishing.Release{Name: "Test", Slug: "Core"}
+	var want []string
+	for _, file := range []struct{ kind, folder, name string }{
+		{"demo", "demos", "Preview.zip"},
+		{"example", "examples", "Lab.zip"},
+		{"plugin", "plugins", "Core.zip"},
+	} {
+		data := releaseZIPFixture(t, file.kind == "plugin")
+		for _, suffix := range []string{"", ".sha256"} {
+			if suffix != "" {
+				data = []byte(fmt.Sprintf("%x  %s\n", sha256.Sum256(data), file.name))
+			}
+			name := file.name + suffix
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			release.Artifacts = append(release.Artifacts, publishing.Artifact{Kind: file.kind, Path: name, Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+			want = append(want, "public/"+file.folder+"/Core/"+name)
+		}
+	}
+	raw, err := json.Marshal(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := planDelivery(deliveryInput{mode: deliveryInventory, path: path})
+	if err != nil || !slices.Equal(plan.keys, want) {
+		t.Fatalf("invalid prepared preview: %#v %v", plan, err)
+	}
+	for _, kind := range api.ReleaseKinds("public-demo") {
+		offset := 2
+		if kind == "demo" {
+			offset = 0
+		} else if kind == "encrypted-plugin" {
+			offset = 4
+		}
+		plan, err := planReleaseFiles(deliveryInput{mode: kind, path: path, version: "2"}, true)
+		if err != nil || !slices.Equal(plan.keys, want[offset:offset+2]) || plan.register.Kind != kind ||
+			plan.upload.Artifacts[0].Kind != kind || plan.upload.Artifacts[1].Kind != kind {
+			t.Fatalf("invalid %s preview: %#v %v", kind, plan, err)
+		}
 	}
 }
 

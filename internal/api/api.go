@@ -270,6 +270,7 @@ type SystemItem struct {
 	DisplayName        string              `json:"DisplayName"`
 	Description        string              `json:"Description"`
 	Version            string              `json:"Version"`
+	MetadataVersion    string              `json:"MetadataVersion"`
 	ChangelogUrl       string              `json:"ChangelogUrl"`
 	DownloadUrl        string              `json:"DownloadUrl"`
 	SourcePaths        []string            `json:"SourcePaths"`
@@ -277,6 +278,14 @@ type SystemItem struct {
 	Versions           []SystemVersionItem `json:"Versions"`
 	IsCoreSystem       bool                `json:"bIsCoreSystem"`
 	MinimumCoreVersion string              `json:"MinimumCoreVersion"`
+}
+
+// LatestMetadataVersion is the edit target, even when an older release is promoted.
+func (s SystemItem) LatestMetadataVersion() string {
+	if s.MetadataVersion != "" {
+		return s.MetadataVersion
+	}
+	return s.Version
 }
 
 func (s *SystemItem) IsPackUpdate() bool {
@@ -343,96 +352,75 @@ func GetAllSystems() ([]SystemItem, error) {
 	return sysResp.OfflineSystemCache, nil
 }
 
-func PatchSystem(systemId string, signature string, regData SystemRegistrationData) error {
-	reqBody := struct {
-		Signature          string   `json:"signature"`
-		TargetPluginName   string   `json:"target_plugin_name"`
-		DisplayName        string   `json:"display_name"`
-		Description        string   `json:"description"`
-		MinimumCoreVersion string   `json:"minimum_core_version"`
-		SourcePaths        []string `json:"source_paths"`
-		ContentPaths       []string `json:"content_paths"`
-		IsCoreSystem       *bool    `json:"is_core_system,omitempty"`
-	}{
-		Signature:          signature,
-		TargetPluginName:   regData.TargetPluginName,
-		DisplayName:        regData.DisplayName,
-		Description:        regData.Description,
-		MinimumCoreVersion: regData.MinimumCoreVersion,
-		SourcePaths:        regData.SourcePaths,
-		ContentPaths:       regData.ContentPaths,
-	}
-
-	isCore := regData.IsCoreSystem
-	reqBody.IsCoreSystem = &isCore
-
-	jsonData, _ := json.Marshal(reqBody)
-	req, err := http.NewRequest("PATCH", BaseURL+"/systems/"+systemId, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("failed to patch system, status code %d", resp.StatusCode)
-	}
-	return nil
+// SystemMetadataPatch only sends fields the publisher changed. For paths,
+// omitzero leaves nil out of the request but preserves [] as an explicit clear.
+type SystemMetadataPatch struct {
+	MetadataVersion    string   `json:"metadata_version"`
+	TargetPluginName   *string  `json:"target_plugin_name,omitempty"`
+	DisplayName        *string  `json:"display_name,omitempty"`
+	Description        *string  `json:"description,omitempty"`
+	MinimumCoreVersion *string  `json:"minimum_core_version,omitempty"`
+	SourcePaths        []string `json:"source_paths,omitzero"`
+	ContentPaths       []string `json:"content_paths,omitzero"`
+	IsCoreSystem       *bool    `json:"is_core_system,omitempty"`
 }
 
-func DeleteSystem(systemId string, signature string) error {
-	reqBody := struct {
-		Signature string `json:"signature"`
-	}{
-		Signature: signature,
-	}
-
-	jsonData, _ := json.Marshal(reqBody)
-	req, err := http.NewRequest("DELETE", BaseURL+"/systems/"+systemId, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("failed to delete system, status code %d", resp.StatusCode)
-	}
-	return nil
+func (p SystemMetadataPatch) Empty() bool {
+	return p.TargetPluginName == nil && p.DisplayName == nil && p.Description == nil &&
+		p.MinimumCoreVersion == nil && p.SourcePaths == nil && p.ContentPaths == nil && p.IsCoreSystem == nil
 }
 
-func DeleteSystemVersion(systemId string, version string, signature string) error {
-	reqBody := struct {
-		Signature string `json:"signature"`
-	}{Signature: signature}
+var ErrSystemMetadataChanged = errors.New("a newer version is available. Reload the update service and edit the latest version")
 
-	jsonData, _ := json.Marshal(reqBody)
-	req, err := http.NewRequest("DELETE", fmt.Sprintf("%s/systems/%s/versions/%s", BaseURL, systemId, version), bytes.NewBuffer(jsonData))
+func PatchSystem(ctx context.Context, systemID, signature string, patch SystemMetadataPatch) error {
+	if patch.Empty() || strings.TrimSpace(patch.MetadataVersion) == "" {
+		return errors.New("editing system details requires a version and at least one change")
+	}
+	if patch.DisplayName != nil && strings.TrimSpace(*patch.DisplayName) == "" ||
+		patch.TargetPluginName != nil && strings.TrimSpace(*patch.TargetPluginName) == "" {
+		return errors.New("display name and target plugin name cannot be cleared")
+	}
+	return mutateSystem(ctx, http.MethodPatch, systemID, "", signature, &patch)
+}
+
+func DeleteSystem(ctx context.Context, systemID, signature string) error {
+	return mutateSystem(ctx, http.MethodDelete, systemID, "", signature, nil)
+}
+
+func DeleteSystemVersion(ctx context.Context, systemID, version, signature string) error {
+	if !validUploadID(version, 128) {
+		return errors.New("invalid system version")
+	}
+	return mutateSystem(ctx, http.MethodDelete, systemID, "/versions/"+version, signature, nil)
+}
+
+func mutateSystem(ctx context.Context, method, systemID, suffix, signature string, patch *SystemMetadataPatch) error {
+	if !validUploadID(systemID, 128) || strings.TrimSpace(signature) == "" {
+		return errors.New("a system ID and publisher signature are required")
+	}
+	body, err := json.Marshal(struct {
+		Signature string `json:"signature"`
+		*SystemMetadataPatch
+	}{signature, patch})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, BaseURL+"/systems/"+systemID+suffix, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("delete version failed: %d - %s", resp.StatusCode, string(body))
+	if resp.StatusCode == http.StatusConflict && method == http.MethodPatch {
+		return ErrSystemMetadataChanged
 	}
-
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("update service rejected %s (HTTP %d)", method, resp.StatusCode)
+	}
 	return nil
 }

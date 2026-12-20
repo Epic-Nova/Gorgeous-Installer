@@ -77,7 +77,9 @@ func (in ReleaseAction) canonicalPlugin() string {
 // Public names are stable across versions. Private keys include the version.
 func (in ReleaseAction) Upload() ReleaseUpload {
 	request := ReleaseUpload{Scope: in.Scope, Plugin: in.canonicalPlugin(), PackID: in.PackID, Artifacts: in.Artifacts}
-	if in.Scope != "public-demo" {
+	if in.Scope == "public-demo" {
+		request.Kind = in.Kind
+	} else {
 		request.Version = in.Version
 	}
 	return request
@@ -86,8 +88,12 @@ func (in ReleaseAction) Upload() ReleaseUpload {
 // CheckReleaseFiles is the local preview check shared by delivery and registry
 // actions. Only actual ZIPs are opened. Sidecars are never treated as payloads.
 func CheckReleaseFiles(in ReleaseAction) error {
+	upload, err := in.Upload().prepareArtifacts()
+	if err != nil {
+		return err
+	}
 	seen := map[string]bool{}
-	for _, a := range in.Artifacts {
+	for _, a := range upload.Artifacts {
 		name := strings.ToLower(a.Name)
 		if seen[name] {
 			return fmt.Errorf("duplicate destination %s", a.Name)
@@ -96,7 +102,7 @@ func CheckReleaseFiles(in ReleaseAction) error {
 		if in.Scope != "public-demo" || strings.HasSuffix(name, ".sha256") {
 			continue
 		}
-		if err := checkPublicZIP(a.Path, in.Kind == "encrypted-plugin"); err != nil {
+		if err := checkPublicZIP(a.Path, a.Kind == "encrypted-plugin"); err != nil {
 			return err
 		}
 	}
@@ -146,6 +152,9 @@ func ValidateReleaseAction(in ReleaseAction) error {
 	}
 	seen := map[string]bool{}
 	for _, a := range in.Artifacts {
+		if a.Kind != "" && (in.Scope != "public-demo" || a.Kind != in.Kind) {
+			return fmt.Errorf("unexpected artifact kind for %s", a.Name)
+		}
 		name := strings.ToLower(a.Name)
 		if seen[name] {
 			return fmt.Errorf("duplicate destination %s", a.Name)
@@ -210,6 +219,9 @@ func ManageRelease(ctx context.Context, in ReleaseAction, sign func(string) (str
 		return nil, err
 	}
 	in.Plugin = in.canonicalPlugin()
+	for i := range in.Artifacts {
+		in.Artifacts[i].Kind = "" // Management takes only the release's top-level kind.
+	}
 	var c managementChallenge
 	if err := postReleaseRequest(ctx, "manage-challenge", in, &c); err != nil {
 		return nil, err

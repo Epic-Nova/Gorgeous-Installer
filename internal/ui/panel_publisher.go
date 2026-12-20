@@ -56,6 +56,7 @@ func packRegistrationPaths(paths []string) (source, content []string) {
 
 func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, ...any), openPrepare func()) fyne.CanvasObject {
 	var loadedManifest *SystemManifest
+	var requestedID string
 
 	var versions []versionEntry
 
@@ -109,6 +110,10 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		}
 	}
 	acceptSource := func(id, version string) bool {
+		if requestedID != "" && requestedID != id {
+			dialog.ShowError(fmt.Errorf("this update targets %s, but the selected source belongs to %s", requestedID, id), win)
+			return false
+		}
 		if !filepath.IsLocal(version) || strings.ContainsAny(version, "/\\:") {
 			dialog.ShowError(fmt.Errorf("enter an Unreal Engine version or Universal"), win)
 			return false
@@ -801,6 +806,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	offlinePublishBtn.SetEnabled(false)
 	installerTypeSelector := widget.NewRadioGroup([]string{"Source", "Binary"}, func(s string) { installerType = s })
 	installerTypeSelector.Horizontal = true
+	installerTypeSelector.Required = true
 	installerTypeSelector.SetSelected("Source")
 	installerSection := releaseSection("Installer update", container.New(layout.NewFormLayout(),
 		newGTLabel("Payload"), installerTypeSelector,
@@ -823,17 +829,29 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	system := releaseSource("System pack", packManifestIDLbl, packManifestNameLbl, sysVerEntry, ueVerEntry, pathEntry, addBtn, packEntriesBox, nil)
 	plugin := releaseSource("Plugin update", pluginManifestIDLbl, pluginManifestNameLbl, pluginSysVerEntry, pluginUeVerEntry, pluginPathEntry, pluginAddBtn, pluginEntriesBox, infoBtn)
 	inputs := container.NewStack()
+	targetLabel := browserLine("", true)
+	clearTarget := widget.NewButton("Clear target", nil)
+	targetBar := container.NewBorder(nil, nil, nil, clearTarget, targetLabel)
+	targetBar.Hide()
+	clearTarget.OnTapped = func() { requestedID = ""; targetBar.Hide() }
+	clearBuilder := func() {
+		requestedID = ""
+		targetBar.Hide()
+		loadedManifest = nil
+		versions = nil
+		for _, label := range []*canvas.Text{packManifestIDLbl, packManifestNameLbl, pluginManifestIDLbl, pluginManifestNameLbl} {
+			setCanvasText(label, "–")
+		}
+		for _, e := range []*widget.Entry{changelogEntry, ueVerEntry, sysVerEntry, installerSysVerEntry, pathEntry, pluginUeVerEntry, pluginSysVerEntry, pluginPathEntry} {
+			e.SetText("")
+		}
+		updateList()
+		publishBtn.SetEnabled(false)
+		offlinePublishBtn.SetEnabled(false)
+	}
 	mode := widget.NewSelect([]string{"Pack Update", "Plugin Update", "Installer Update"}, func(s string) {
 		if s != publishMode {
-			loadedManifest = nil
-			versions = nil
-			for _, label := range []*canvas.Text{packManifestIDLbl, packManifestNameLbl, pluginManifestIDLbl, pluginManifestNameLbl} {
-				setCanvasText(label, "–")
-			}
-			for _, e := range []*widget.Entry{changelogEntry, ueVerEntry, sysVerEntry, installerSysVerEntry, pathEntry, pluginUeVerEntry, pluginSysVerEntry, pluginPathEntry} {
-				e.SetText("")
-			}
-			updateList()
+			clearBuilder()
 		}
 		publishMode = s
 		panel := system
@@ -849,7 +867,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		offlinePublishBtn.SetEnabled(s == "Installer Update" || loadedManifest != nil)
 	})
 	mode.SetSelected(publishMode)
-	source := container.NewVScroll(container.NewVBox(mode, inputs))
+	source := container.NewVScroll(container.NewVBox(mode, targetBar, inputs))
 	actions := container.NewVScroll(container.NewVBox(
 		releaseSection("Local package", container.NewVBox(releaseText("Build offline installers and archives. Use Deliver files to upload a finished package."), offlinePublishBtn)),
 		releaseSection("Publish an update", container.NewVBox(
@@ -861,27 +879,82 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	updateTabs := container.NewAppTabs(
 		container.NewTabItem("Register files", g.buildDeliveryPanel(win, appendStatus, true)),
 		container.NewTabItem("Build from source", container.NewPadded(updates)))
-	editRelease := func(target api.StoredRelease) {
+	editRelease := func(target api.StoredRelease, upload bool) {
+		if g.stopDelivery != nil {
+			dialog.ShowInformation("Upload in progress", "Wait for the current publisher request to finish.", win)
+			return
+		}
+		if len(target.Version) == 81 {
+			target.Version = strings.TrimPrefix(target.Version, "v")
+		}
 		g.registrationFields.selectTarget(target)
 		g.registrationFromProfile.SetChecked(false)
-		g.registrationFile.SetText("")
+		g.registrationUpload.SetChecked(upload)
+		g.registrationFile.SetText(releaseLocalFiles(g.registrationProfile.Text, target))
 		updateTabs.SelectIndex(0)
 		tabs.SelectIndex(1)
 	}
-	manageTabs := container.NewAppTabs(
-		container.NewTabItem("Registered files", g.buildRegistryPanel(win, appendStatus, editRelease)),
-		container.NewTabItem("Update service", g.buildManageContentSection(win, appendStatus)))
+	openBuilder := func(system api.SystemItem) {
+		next := "Plugin Update"
+		if system.IsInstallerUpdate() {
+			next = "Installer Update"
+		} else if system.IsPackUpdate() {
+			next = "Pack Update"
+		}
+		if system.IsInstallerUpdate() && system.SystemId != "GorgeousInstaller-Bin" && system.SystemId != "GorgeousInstaller-Source" {
+			dialog.ShowInformation("Unknown installer target", system.SystemId, win)
+			return
+		}
+		open := func() {
+			if next == publishMode {
+				clearBuilder()
+			} else {
+				mode.SetSelected(next)
+			}
+			if system.IsInstallerUpdate() {
+				if system.SystemId == "GorgeousInstaller-Bin" {
+					installerTypeSelector.SetSelected("Binary")
+				} else {
+					installerTypeSelector.SetSelected("Source")
+				}
+				publishBtn.SetEnabled(true)
+				offlinePublishBtn.SetEnabled(true)
+			} else {
+				requestedID = system.SystemId
+				targetLabel.SetText("Target  ·  " + requestedID)
+				targetBar.Show()
+			}
+			updateTabs.SelectIndex(1)
+			tabs.SelectIndex(1)
+		}
+		if len(versions) != 0 || changelogEntry.Text != "" || sysVerEntry.Text != "" || installerSysVerEntry.Text != "" || pluginSysVerEntry.Text != "" || pathEntry.Text != "" || pluginPathEntry.Text != "" || ueVerEntry.Text != "" || pluginUeVerEntry.Text != "" {
+			dialog.ShowConfirm("Prepare an update for "+system.SystemId+"?", "Switching clears the current source selection, release notes and version fields.", func(ok bool) {
+				if ok {
+					open()
+				}
+			}, win)
+			return
+		}
+		open()
+	}
+	browser := &releaseBrowser{app: g, win: win, log: appendStatus, edit: editRelease, build: openBuilder}
+	g.releaseBrowser = browser
+	manage := container.NewTabItemWithIcon("Manage releases", theme.FolderOpenIcon(), browser.view())
 	tabs = container.NewAppTabs(
 		container.NewTabItemWithIcon("Deliver files", theme.UploadIcon(), g.buildDeliveryPanel(win, appendStatus, false)),
 		container.NewTabItemWithIcon("Updates", theme.ViewRefreshIcon(), updateTabs),
 		container.NewTabItemWithIcon("Example installers", theme.StorageIcon(), container.NewVScroll(g.buildExamplePublisherPanel(win, appendStatus))),
-		container.NewTabItemWithIcon("Manage releases", theme.SettingsIcon(), manageTabs))
+		manage)
 	prepare := widget.NewButtonWithIcon("Prepare Plugin for Publishing", theme.DocumentCreateIcon(), openPrepare)
 	header := container.NewBorder(nil, nil, nil, prepare, container.NewHBox(releaseTitle("Publisher"), newGTLabel("YubiKey  ·  PIV")))
 	surface := publisherSurface(container.NewPadded(container.NewBorder(header, nil, nil, nil, tabs)))
-	tabs.OnSelected = func(*container.TabItem) { surface.Refresh() }
-	updateTabs.OnSelected = tabs.OnSelected
-	manageTabs.OnSelected = tabs.OnSelected
+	tabs.OnSelected = func(tab *container.TabItem) {
+		if tab == manage {
+			browser.open()
+		}
+		surface.Refresh()
+	}
+	updateTabs.OnSelected = func(*container.TabItem) { surface.Refresh() }
 	return surface
 }
 

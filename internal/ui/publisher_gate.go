@@ -18,6 +18,9 @@ func (g *GUIApp) lockPublisher(win fyne.Window, active bool) {
 	if g.stopDelivery != nil {
 		g.stopDelivery()
 	}
+	if g.releaseBrowser != nil {
+		g.releaseBrowser.clear()
+	}
 	if !active {
 		return
 	}

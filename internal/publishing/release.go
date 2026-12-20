@@ -25,6 +25,21 @@ type Artifact struct {
 	Kind   string `json:"kind"`
 }
 
+// PublicKind bridges the build manifest and the upload/registry vocabulary.
+// A generic example may be narrowed by an explicit example type selection.
+func (a Artifact) PublicKind(filter string) string {
+	switch a.Kind {
+	case "plugin":
+		return "encrypted-plugin"
+	case "example":
+		switch filter {
+		case "content-example", "project-example", "game-feature-example":
+			return filter
+		}
+	}
+	return a.Kind
+}
+
 func encryptedPlugin(file string) error {
 	z, err := zip.OpenReader(file)
 	if err != nil {
@@ -50,7 +65,9 @@ func encryptedPlugin(file string) error {
 }
 func inspect(root, rel, kind string) (Artifact, error) {
 	a := Artifact{Path: rel, Kind: kind}
-	if kind != "plugin" && kind != "demo" && kind != "example" {
+	switch kind {
+	case "plugin", "encrypted-plugin", "demo", "example", "content-example", "project-example", "game-feature-example":
+	default:
 		return a, fmt.Errorf("unknown artifact type %q", kind)
 	}
 	if !filepath.IsLocal(rel) || filepath.ToSlash(filepath.Clean(rel)) != rel || strings.ContainsAny(rel, "\\:") {
@@ -76,7 +93,7 @@ func inspect(root, rel, kind string) (Artifact, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return a, fmt.Errorf("empty or invalid artifact: %s", rel)
 	}
-	if kind == "plugin" && !strings.HasSuffix(rel, ".sha256") {
+	if a.PublicKind("") == "encrypted-plugin" && !strings.HasSuffix(rel, ".sha256") {
 		if err := encryptedPlugin(filepath.Join(root, rel)); err != nil {
 			return a, err
 		}
@@ -103,13 +120,13 @@ func LoadRelease(path string) (Release, error) {
 	if len(r.Artifacts) == 0 || !validName(r.Slug) || !validName(r.Name) {
 		return r, fmt.Errorf("invalid release manifest")
 	}
-	seen := map[string]bool{}
+	seen := map[string]string{}
 	for _, a := range r.Artifacts {
 		key := strings.ToLower(filepath.Base(a.Path))
-		if seen[key] {
+		if _, exists := seen[key]; exists {
 			return r, fmt.Errorf("duplicate artifact filename %s", key)
 		}
-		seen[key] = true
+		seen[key] = a.PublicKind("")
 		actual, e := inspect(filepath.Dir(path), a.Path, a.Kind)
 		if e != nil {
 			return r, e
@@ -120,8 +137,11 @@ func LoadRelease(path string) (Release, error) {
 	}
 	for key := range seen {
 		name := strings.TrimSuffix(key, ".sha256")
-		if !seen[name] || !seen[name+".sha256"] {
+		if seen[name] == "" || seen[name+".sha256"] == "" {
 			return r, fmt.Errorf("missing file or sidecar: %s", name)
+		}
+		if seen[name] != seen[name+".sha256"] {
+			return r, fmt.Errorf("mismatched release kinds for %s and its checksum", name)
 		}
 	}
 	return r, nil

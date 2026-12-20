@@ -25,6 +25,7 @@ import (
 // nor object storage credentials. PIV signing stays with the calling UI.
 type ReleaseUpload struct {
 	Scope     string           `json:"scope"`
+	Kind      string           `json:"-"` // Default for a single public type. The upload API takes kind per artifact.
 	Plugin    string           `json:"plugin"`
 	Version   string           `json:"version,omitempty"`
 	PackID    string           `json:"pack_id,omitempty"`
@@ -36,6 +37,7 @@ type ReleaseUpload struct {
 type UploadArtifact struct {
 	Name   string `json:"name"`
 	Path   string `json:"-"`
+	Kind   string `json:"kind,omitempty"`
 	SHA256 string `json:"sha256"`
 	Size   int64  `json:"size"`
 }
@@ -49,6 +51,52 @@ func validUploadID(s string, maxLength int) bool {
 func validUploadName(name string) bool {
 	base := strings.TrimSuffix(strings.ToLower(name), ".sha256")
 	return validUploadID(name, 180) && (strings.HasSuffix(base, ".zip") || strings.HasSuffix(base, ".exe") || strings.HasSuffix(base, ".tar.gz"))
+}
+
+func publicFolder(kind string) (string, error) {
+	switch kind {
+	case "demo":
+		return "demos", nil
+	case "example", "content-example", "project-example", "game-feature-example":
+		return "examples", nil
+	case "encrypted-plugin":
+		return "plugins", nil
+	default:
+		return "", fmt.Errorf("unknown public release kind %q", kind)
+	}
+}
+
+// Normalize a copy for upload so registry metadata keeps its top-level kind.
+func (in ReleaseUpload) prepareArtifacts() (ReleaseUpload, error) {
+	in.Artifacts = append([]UploadArtifact(nil), in.Artifacts...)
+	kinds := make(map[string]string, len(in.Artifacts))
+	for i := range in.Artifacts {
+		a := &in.Artifacts[i]
+		if in.Scope != "public-demo" {
+			if a.Kind != "" {
+				return in, errors.New("private uploads do not take per-file release kinds")
+			}
+			continue
+		}
+		if a.Kind == "" {
+			a.Kind = in.Kind
+			if a.Kind == "" {
+				a.Kind = "demo" // Older direct upload callers omitted the public type.
+			}
+		}
+		if in.Kind != "" && a.Kind != in.Kind {
+			return in, fmt.Errorf("%s does not match the selected release kind", a.Name)
+		}
+		if _, err := publicFolder(a.Kind); err != nil {
+			return in, err
+		}
+		payload := strings.TrimSuffix(strings.ToLower(a.Name), ".sha256")
+		if prior := kinds[payload]; prior != "" && prior != a.Kind {
+			return in, fmt.Errorf("mismatched release kind for %s and its checksum", payload)
+		}
+		kinds[payload] = a.Kind
+	}
+	return in, nil
 }
 
 // ReleaseUploadKey previews the destination before requesting a signature.
@@ -68,7 +116,24 @@ func ReleaseUploadKey(in ReleaseUpload, name string) (string, error) {
 		if strings.EqualFold(slug, "GorgeousLoadingscreens") {
 			slug = "GorgeousLoadingscreens"
 		}
-		return "public/demos/" + slug + "/" + name, nil
+		kind := in.Kind
+		for _, file := range in.Artifacts {
+			if file.Name == name && file.Kind != "" {
+				kind = file.Kind
+				break
+			}
+		}
+		if kind == "" {
+			kind = "demo"
+		}
+		folder, err := publicFolder(kind)
+		if err != nil {
+			return "", err
+		}
+		if kind == "encrypted-plugin" && !strings.HasSuffix(strings.TrimSuffix(strings.ToLower(name), ".sha256"), ".zip") {
+			return "", errors.New("encrypted plugins require a ZIP archive or its checksum")
+		}
+		return "public/" + folder + "/" + slug + "/" + name, nil
 	}
 	if !validUploadID(in.Version, 80) {
 		return "", errors.New("a valid private release version is required")
@@ -281,7 +346,11 @@ func postPublisherRequest(ctx context.Context, route string, input, output any, 
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return fmt.Errorf("release %s rejected (HTTP %d)", route, response.StatusCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(output); err != nil {
+	limit := int64(2 << 20)
+	if route == "releases/browse" {
+		limit = 4 << 20 // Up to 500 registered files and 1,500 public objects.
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, limit)).Decode(output); err != nil {
 		return fmt.Errorf("invalid release %s response: %w", route, err)
 	}
 	return nil
@@ -300,7 +369,10 @@ func UploadRelease(ctx context.Context, in ReleaseUpload, sign func(challenge st
 	if len(in.Artifacts) == 0 || len(in.Artifacts) > 64 {
 		return errors.New("select 1 to 64 release files")
 	}
-	in.Artifacts = append([]UploadArtifact(nil), in.Artifacts...)
+	in, err := in.prepareArtifacts()
+	if err != nil {
+		return err
+	}
 	keys := make([]string, len(in.Artifacts))
 	local := make([]os.FileInfo, len(in.Artifacts))
 	seen := make(map[string]bool, len(in.Artifacts))
@@ -321,8 +393,8 @@ func UploadRelease(ctx context.Context, in ReleaseUpload, sign func(challenge st
 		if actual.Name != a.Name || actual.Size != a.Size || actual.SHA256 != a.SHA256 {
 			return fmt.Errorf("%s does not match the approved release inventory", a.Name)
 		}
-		if in.Scope == "public-demo" {
-			if err := CheckPublicArchive(actual.Path); err != nil {
+		if in.Scope == "public-demo" && !strings.HasSuffix(strings.ToLower(a.Name), ".sha256") {
+			if err := checkPublicZIP(actual.Path, a.Kind == "encrypted-plugin"); err != nil {
 				return err
 			}
 		}

@@ -113,7 +113,7 @@ When the release and its destinations are ready, submit explicitly.
 gorgeous-installer deliver --release Exports/release.json --upload --allow-network
 ```
 
-The upload requires the publisher's YubiKey signature from PIV Slot 9C. Supply the PIN at the hidden terminal prompt. The API authorizes the reviewed S3 keys and the Installer uploads directly to them. The public Loading Screens release targets `public/demos/GorgeousLoadingscreens/`. Use the separate system and integration pack scopes for private delivery.
+Approve the entire prepared upload with one YubiKey signature from PIV Slot 9C. Enter the PIN at the hidden terminal prompt. The API authorizes the reviewed keys and the Installer uploads each file directly to S3. For Loading Screens, the startup demo goes to `public/demos/GorgeousLoadingscreens/`, the Lab to `public/examples/GorgeousLoadingscreens/` and the encrypted plugin ZIPs to `public/plugins/GorgeousLoadingscreens/`. Each checksum goes beside its file.
 
 To preview a single private artifact with its adjacent checksum, specify its destination scope and version.
 
@@ -124,19 +124,43 @@ gorgeous-installer deliver --file "Exports/Integration-Pack.zip" --scope integra
 
 ## Release types and actions
 
-**Deliver files** sends the selected files to their reviewed destinations. **Updates** registers files already in storage or uploads them before registration. **Manage releases** lists versions and lets you promote or retire a registration. Retiring a version leaves the stored files in place. Use the same kind, plugin identifier and pack identifier throughout each workflow.
+**Deliver files** uploads files to the destinations shown in the preview. **Updates → Register files** registers a version using files already in storage or uploads new files before registration. Open **Manage releases** to review the inventory and start an update.
 
 | Destination | Supported kinds | Additional selection |
 | --- | --- | --- |
-| `public/demos/<slug>/` | `demo`, `example`, `encrypted-plugin`, `content-example`, `project-example`, `game-feature-example` | Public folder name |
+| `public/demos/<slug>/` | `demo` | Public folder name |
+| `public/examples/<slug>/` | `example`, `content-example`, `project-example`, `game-feature-example` | Public folder name |
+| `public/plugins/<slug>/` | `encrypted-plugin` | Public folder name and a ZIP with every file AES-encrypted |
 | `systems/<plugin>/v<version>/` | `system`, `content`, `code`, `hybrid`, `plugin-update`, `installer-source`, `installer-binary` | The installer identifiers are `GorgeousInstaller-Source` and `GorgeousInstaller-Bin` |
 | `integration-packs/<plugin>/<pack-id>/v<version>/` | `integration-pack` | Owning plugin and pack identifier |
 
 Public keys are shared across versions. Use unique filenames if you need to keep earlier public downloads available. Identifiers and file names start with a letter or digit and use letters, digits, periods, underscores, plus signs and hyphens. Avoid consecutive periods and trailing periods.
 
-Repeat `--file` to deliver or register multiple related files. With `--release`, omit `--kind` to select the entire prepared inventory, or choose `demo`, `encrypted-plugin` or `example`. Selecting an example subtype applies that label to the inventory's example entries. The profile supplies the slug for prepared releases. Select private types by file.
+Repeat `--file` to deliver or register multiple related files. With `--release`, omit `--kind` to select the entire prepared inventory, or choose a public type. The Installer maps the manifest type `plugin` to `encrypted-plugin`. Selecting an example subtype applies that label to generic example entries. The profile supplies the slug for prepared releases. Select private types by file.
 
-**Registered files** manages the signed artifact registry. **Update service** manages the existing catalog used by installed clients. Making an artifact current in the registry keeps those client feeds unchanged.
+For a mixed inventory, `--action update` requests one signature for the whole upload and a separate signature for each release type during registration. If registration fails after delivery, check `--action list` for the affected type and use `--action register` to finish without sending the files again.
+
+### Browse and update a release
+
+1. Open **Publisher → Manage releases** and choose **Load inventory**. Approve once with your YubiKey to load registered versions and public files. Searching, filtering and opening details use the loaded inventory.
+2. Select **Registered**, **S3 only** or **Update service**. Narrow the results by release type or search for a filename, version, plugin or SHA-256. Select a row to inspect the available metadata. A public file can appear before registration. The S3 listing alone supplies no verified version or SHA-256.
+3. Right-click a row or use **…** in the details panel to choose the next action.
+
+| Source | Action | Result |
+| --- | --- | --- |
+| Registered | **Update release…** | Opens the registration form for this stream with **Upload and register** selected. Choose the new version and files. |
+| Registered | **Register existing files…** | Verifies the local files against objects already in storage and records the version. |
+| S3 only | **Register files…** | Select the matching local files and enter the version. Check the example subtype before registration. |
+| S3 only | **Upload and register…** | Replaces the selected destinations before registering a version. |
+| Update service | **Build update…** | Opens the publishing workflow for the catalog used by installed clients. |
+
+Choose **Preview paths** in the registration form and verify all destinations, sizes and checksums. **Upload and register** needs two approvals for one release type. The first authorizes the upload, the second the registration. Use **Make current…** to promote a registered version or **Remove registration…** to retire it while retaining the stored files. Changes to the registry leave the installed clients' update feed unchanged.
+
+When a matching local `release.json` is selected, the browser fills in the local files for the entire selected registration or the public file and its checksum. If any file is missing, choose the files manually. Always review the list before signing, especially when several UE builds belong to one registration.
+
+The update service lists each version separately. **Edit details…** is available on the latest version. If another version was published after loading the list, refresh before saving. Building an installer update selects the matching binary or source payload.
+
+### Register and promote from the command line
 
 These commands preview operations on an integration pack. Review the keys and metadata, then append `--apply --allow-network` for a signed operation. The `register` action verifies the existing object size and checksum. The `update` action uploads the selected file before registration. Both accept `--release` for a prepared set of public files.
 

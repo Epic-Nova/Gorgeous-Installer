@@ -60,6 +60,10 @@ func TestReleaseUploadKey(t *testing.T) {
 		{ReleaseUpload{Scope: "system", Plugin: "Core", Version: "v2"}, "file.ini", ""},
 		{ReleaseUpload{Scope: "system", Plugin: "Core", Version: "v2"}, "unsafe..zip", ""},
 		{ReleaseUpload{Scope: "public-demo", Plugin: "Core"}, "file.zip", "public/demos/Core/file.zip"},
+		{ReleaseUpload{Scope: "public-demo", Kind: "project-example", Plugin: "Core"}, "Lab.exe", "public/examples/Core/Lab.exe"},
+		{ReleaseUpload{Scope: "public-demo", Kind: "encrypted-plugin", Plugin: "Core"}, "Core.zip.sha256", "public/plugins/Core/Core.zip.sha256"},
+		{ReleaseUpload{Scope: "public-demo", Kind: "encrypted-plugin", Plugin: "Core"}, "Core.exe.sha256", ""},
+		{ReleaseUpload{Scope: "public-demo", Kind: "system", Plugin: "Core"}, "Core.zip", ""},
 		{ReleaseUpload{Scope: "public-demo", Plugin: "../Core"}, "file.zip", ""},
 		{ReleaseUpload{Scope: "integration-pack", Plugin: "Core", Version: "v2"}, "file.zip", ""},
 	} {
@@ -106,7 +110,8 @@ func TestReleaseUploadLocalHTTPS(t *testing.T) {
 						t.Errorf("challenge leaked local path or was unreadable: %v", err)
 					}
 					var desc ReleaseUpload
-					if err := json.Unmarshal(body, &desc); err != nil || len(desc.Artifacts) != 2 || desc.Artifacts[0].SHA256 != fmt.Sprintf("%x", hash) {
+					if err := json.Unmarshal(body, &desc); err != nil || len(desc.Artifacts) != 2 || desc.Artifacts[0].SHA256 != fmt.Sprintf("%x", hash) ||
+						desc.Artifacts[0].Kind != "demo" || desc.Artifacts[1].Kind != "demo" {
 						t.Errorf("wrong manifest %s", body)
 					}
 					out := uploadChallenge{Success: true, ChallengeID: "fixture-id", Challenge: challenge, Scope: in.Scope, Keys: slices.Clone(keys)}

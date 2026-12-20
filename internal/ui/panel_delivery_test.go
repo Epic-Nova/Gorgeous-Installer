@@ -112,7 +112,7 @@ func TestPublisherDashboardLoadsPreparedProfileOffline(t *testing.T) {
 	}
 	prepare := (&preparePanel{win: win, onRelease: g.linkPreparedProfile}).view()
 	if g.deliveryProfile.Text != filepath.Join(dir, c.Output, "release.json") || g.deliveryFields.plugin.Text != c.Slug ||
-		g.registrationProfile.Text != g.deliveryProfile.Text || g.registrationFields.plugin.Text != c.Slug || g.registryFields.plugin.Text != c.Slug {
+		g.registrationProfile.Text != g.deliveryProfile.Text || g.registrationFields.plugin.Text != c.Slug || g.releaseBrowser.profileSlug != c.Slug {
 		t.Fatal("release path and slug must follow the profile")
 	}
 	for _, page := range []struct {

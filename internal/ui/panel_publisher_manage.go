@@ -3,343 +3,234 @@
 package ui
 
 import (
-	"fmt"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
-	"strings"
 
 	"gorgeous-installer/internal/api"
 )
 
-func (g *GUIApp) buildManageContentSection(win fyne.Window, appendStatus func(string, ...any)) fyne.CanvasObject {
-	packs, plugins, installers := container.NewVBox(), container.NewVBox(), container.NewVBox()
-	tabs := container.NewAppTabs(
-		container.NewTabItem("Systems", container.NewVScroll(packs)),
-		container.NewTabItem("Plugins", container.NewVScroll(plugins)),
-		container.NewTabItem("Installer", container.NewVScroll(installers)))
-	status := newGTLabel("Refresh to retrieve published releases.")
-	refresh := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), nil)
-	var refreshAll func()
-	render := func(list *fyne.Container, systems []api.SystemItem) {
-		list.RemoveAll()
-		if len(systems) == 0 {
-			list.Add(widget.NewLabel("No published releases."))
-		}
-		for _, s := range systems {
-			edit := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() { g.showEditDialog(s, win, refreshAll, appendStatus) })
-			remove := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() { g.showDeleteDialog(s, win, refreshAll, appendStatus) })
-			remove.Importance = widget.DangerImportance
-			name := releaseText(s.DisplayName)
-			name.TextStyle = fyne.TextStyle{Bold: true}
-			header := container.NewBorder(nil, nil, nil, container.NewHBox(edit, remove), container.NewVBox(name, releaseText(s.SystemId+"  ·  "+s.Version)))
-			body := container.NewVBox(header)
-			if len(s.Versions) > 0 {
-				details := container.NewVBox()
-				for _, v := range s.Versions {
-					label := v.Version
-					if v.IsMasterUpdate {
-						label += "  ·  master"
-					}
-					promote := widget.NewButton("Make current", func() {
-						dialog.ShowConfirm("Make this version current?", s.SystemId+"  ·  "+v.Version, func(ok bool) {
-							if !ok {
-								return
-							}
-							go func() {
-								challenge, err := api.GetPublishChallenge(s.SystemId)
-								if err == nil {
-									var signature string
-									signature, err = g.performPIVSign(win, challenge, appendStatus, nil)
-									if err == nil {
-										err = api.PromoteSystemVersion(s.SystemId, v.Version, signature)
-									}
-								}
-								fyne.Do(func() {
-									if err != nil {
-										dialog.ShowError(err, win)
-										return
-									}
-									refreshAll()
-								})
-							}()
-						}, win)
-					})
-					if v.IsMasterUpdate {
-						promote.Disable()
-					}
-					details.Add(container.NewBorder(nil, nil, nil, promote, widget.NewLabel(label)))
-				}
-				body.Add(widget.NewAccordion(widget.NewAccordionItem(fmt.Sprintf("Versions (%d)", len(s.Versions)), details)))
-			}
-			list.Add(newGTRoundedSurface(gtBg1, 10, container.NewPadded(body)))
-		}
+// The menu, its confirmation, and the signed action share one unlock. A new
+// session must never revive an old confirmation after a YubiKey was removed.
+func showSystemDialog(ctx context.Context, d dialog.Dialog) {
+	if ctx == nil || ctx.Err() != nil {
+		return
 	}
-	refreshAll = func() {
-		refresh.Disable()
-		setCanvasText(status, "Retrieving releases…")
-		go func() {
-			systems, err := api.GetAllSystems()
-			fyne.Do(func() {
-				refresh.Enable()
-				if err != nil {
-					setCanvasText(status, "Could not retrieve releases")
-					dialog.ShowError(err, win)
-					return
-				}
-				render(packs, filterPacks(systems))
-				render(plugins, filterPluginUpdates(systems))
-				render(installers, filterInstallerUpdates(systems))
-				setCanvasText(status, fmt.Sprintf("%d published entries", len(systems)))
-			})
-		}()
-	}
-	refresh.OnTapped = refreshAll
-	return container.NewPadded(container.NewBorder(container.NewBorder(nil, nil, status, refresh), nil, nil, nil, tabs))
-}
-
-func filterPacks(systems []api.SystemItem) []api.SystemItem {
-	var result []api.SystemItem
-	for _, s := range systems {
-		if s.IsPackUpdate() {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-func filterInstallerUpdates(systems []api.SystemItem) []api.SystemItem {
-	var result []api.SystemItem
-	for _, s := range systems {
-		if s.IsInstallerUpdate() {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-func filterPluginUpdates(systems []api.SystemItem) []api.SystemItem {
-	var result []api.SystemItem
-	for _, s := range systems {
-		if s.IsPluginUpdate() {
-			result = append(result, s)
-		}
-	}
-	return result
-}
-
-func (g *GUIApp) showDeleteDialog(s api.SystemItem, win fyne.Window, refreshList func(), appendStatus func(string, ...any)) {
-	var versionOptions []string
-	for _, v := range s.Versions {
-		versionOptions = append(versionOptions, v.Version)
-	}
-
-	var d dialog.Dialog
-	content := container.NewVBox()
-
-	if len(versionOptions) > 0 {
-		verSelect := widget.NewSelect(versionOptions, nil)
-		verSelect.SetSelected(versionOptions[0])
-
-		delVerBtn := widget.NewButtonWithIcon("Delete Version", theme.DeleteIcon(), func() {
-			d.Hide()
-			dialog.ShowConfirm("Confirm", "Delete version "+verSelect.Selected+"?", func(b bool) {
-				if b {
-					g.deleteSystemVersion(win, s.SystemId, verSelect.Selected, refreshList, appendStatus)
-				}
-			}, win)
-		})
-
-		content.Add(widget.NewLabel("Select a specific version to delete:"))
-		content.Add(container.NewHBox(verSelect, delVerBtn))
-		content.Add(widget.NewLabelWithStyle("OR", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
-	}
-
-	delSysBtn := widget.NewButtonWithIcon("Delete ENTIRE System", theme.DeleteIcon(), func() {
-		d.Hide()
-		dialog.ShowConfirm("Confirm", "Delete system "+s.SystemId+"?", func(b bool) {
-			if b {
-				g.deleteSystem(win, s.SystemId, refreshList, appendStatus)
-			}
-		}, win)
-	})
-	delSysBtn.Importance = widget.DangerImportance
-
-	content.Add(widget.NewLabel("Delete the ENTIRE system and all its versions:"))
-	content.Add(delSysBtn)
-
-	d = dialog.NewCustom("Delete System or Version", "Cancel", content, win)
+	stop := context.AfterFunc(ctx, func() { fyne.Do(d.Hide) })
+	d.SetOnClosed(func() { stop() })
 	d.Show()
 }
 
+func (g *GUIApp) showDeleteDialog(s api.SystemItem, win fyne.Window, refreshList func(), appendStatus func(string, ...any)) {
+	ctx := g.publisherContext
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	var d dialog.Dialog
+	confirm := func(label, message string, remove func(context.Context, string) error) {
+		d.Hide()
+		if ctx.Err() != nil {
+			return
+		}
+		c := dialog.NewConfirm(label+"?", message, func(ok bool) {
+			if ok {
+				g.changeSystem(ctx, s.SystemId, label, remove, refreshList, appendStatus)
+			}
+		}, win)
+		c.SetConfirmText(label)
+		c.SetConfirmImportance(widget.DangerImportance)
+		c.SetDismissText("Cancel")
+		showSystemDialog(ctx, c)
+	}
+
+	content := container.NewVBox(widget.NewLabelWithStyle(s.SystemId, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+	var versions []string
+	for _, v := range s.Versions {
+		if v.Version != "" {
+			versions = append(versions, v.Version)
+		}
+	}
+	if len(versions) == 0 && s.Version != "" {
+		versions = append(versions, s.Version)
+	}
+	if len(versions) > 0 {
+		selectVersion := widget.NewSelect(versions, nil)
+		selectVersion.SetSelected(versions[0])
+		remove := widget.NewButtonWithIcon("Delete version…", theme.DeleteIcon(), func() {
+			version := selectVersion.Selected
+			confirm("Delete version", "Remove version "+version+" of "+s.SystemId+" from the update service?", func(ctx context.Context, sig string) error {
+				return api.DeleteSystemVersion(ctx, s.SystemId, version, sig)
+			})
+		})
+		content.Add(container.NewHBox(selectVersion, remove))
+		content.Add(widget.NewSeparator())
+	}
+
+	removeAll := widget.NewButtonWithIcon("Delete entire system…", theme.DeleteIcon(), func() {
+		confirm("Delete entire system", "Permanently remove "+s.SystemId+" and all its versions from the update service?", func(ctx context.Context, sig string) error {
+			return api.DeleteSystem(ctx, s.SystemId, sig)
+		})
+	})
+	removeAll.Importance = widget.DangerImportance
+	content.Add(removeAll)
+	d = dialog.NewCustom("Remove from update service", "Cancel", content, win)
+	showSystemDialog(ctx, d)
+}
+
 func (g *GUIApp) showEditDialog(sys api.SystemItem, win fyne.Window, refreshList func(), appendStatus func(string, ...any)) {
-	targetPluginEntry := widget.NewEntry()
-	targetPluginEntry.SetText(sys.TargetPluginName)
-
-	displayNameEntry := widget.NewEntry()
-	displayNameEntry.SetText(sys.DisplayName)
-
-	descEntry := widget.NewMultiLineEntry()
-	descEntry.SetText(sys.Description)
-
-	minCoreEntry := widget.NewEntry()
-	minCoreEntry.SetText(sys.MinimumCoreVersion)
-	minCoreEntry.SetPlaceHolder("e.g., 1.0.0")
-
-	sourcePathsEntry := widget.NewMultiLineEntry()
-	for _, p := range sys.SourcePaths {
-		sourcePathsEntry.SetText(sourcePathsEntry.Text + p + "\n")
+	ctx := g.publisherContext
+	if ctx == nil || ctx.Err() != nil {
+		return
 	}
-	sourcePathsEntry.SetPlaceHolder("One path per line")
-
-	contentPathsEntry := widget.NewMultiLineEntry()
-	for _, p := range sys.ContentPaths {
-		contentPathsEntry.SetText(contentPathsEntry.Text + p + "\n")
+	if strings.TrimSpace(sys.LatestMetadataVersion()) == "" {
+		dialog.ShowError(errors.New("reload the update service to retrieve the latest version"), win)
+		return
 	}
-	contentPathsEntry.SetPlaceHolder("One path per line")
-
-	isCoreCheck := widget.NewCheck("Is Core System", nil)
-	isCoreCheck.SetChecked(sys.IsCoreSystem)
-
-	formItems := []*widget.FormItem{
-		widget.NewFormItem("System ID (Locked)", widget.NewLabel(sys.SystemId)),
-		widget.NewFormItem("Display Name", displayNameEntry),
-		widget.NewFormItem("Description", descEntry),
-	}
-
-	isInstaller := sys.IsInstallerUpdate()
-	isPack := sys.IsPackUpdate()
-	isPlugin := sys.IsPluginUpdate()
-
-	if !isInstaller {
-		formItems = append(formItems, widget.NewFormItem("Minimum Core Version", minCoreEntry))
-	}
-
-	if isPack {
-		formItems = append(formItems,
-			widget.NewFormItem("Source Paths", sourcePathsEntry),
-			widget.NewFormItem("Content Paths", contentPathsEntry),
-			widget.NewFormItem("Core Setup", isCoreCheck),
-		)
-	} else if isPlugin {
-		formItems = append(formItems, widget.NewFormItem("Target Plugin Name", targetPluginEntry))
-	}
-
-	dialog.ShowForm("Edit System "+sys.SystemId, "Save", "Cancel", formItems, func(b bool) {
-		if b {
-			regData := api.SystemRegistrationData{
-				DisplayName:        displayNameEntry.Text,
-				Description:        descEntry.Text,
-				IsCoreSystem:       isCoreCheck.Checked,
-				MinimumCoreVersion: minCoreEntry.Text,
-			}
-			if isPlugin {
-				regData.TargetPluginName = targetPluginEntry.Text
-			}
-			if isPack {
-				regData.SourcePaths = parsePaths(sourcePathsEntry.Text)
-				regData.ContentPaths = parsePaths(contentPathsEntry.Text)
-			}
-
-			go func() {
-				g.patchSystem(win, sys.SystemId, regData, appendStatus)
-				fyne.Do(func() {
-					refreshList()
-				})
-			}()
+	items, changes := systemEditForm(sys)
+	d := dialog.NewForm("Edit update service details", "Save changes", "Cancel", items, func(ok bool) {
+		if !ok || ctx.Err() != nil {
+			return
 		}
+		patch := changes()
+		if patch.Empty() {
+			appendStatus("No changes to %s", sys.SystemId)
+			return
+		}
+		g.changeSystem(ctx, sys.SystemId, "Save changes", func(ctx context.Context, sig string) error {
+			return api.PatchSystem(ctx, sys.SystemId, sig, patch)
+		}, refreshList, appendStatus)
 	}, win)
+	showSystemDialog(ctx, d)
 }
 
-func parsePaths(text string) []string {
-	var result []string
-	lines := strings.Split(text, "\n")
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			result = append(result, trimmed)
+func systemEditForm(sys api.SystemItem) ([]*widget.FormItem, func() api.SystemMetadataPatch) {
+	name := func(value string) *widget.Entry {
+		entry := widget.NewEntry()
+		entry.SetText(value)
+		entry.Validator = func(text string) error {
+			if text != value && strings.TrimSpace(text) == "" {
+				return errors.New("this name cannot be cleared")
+			}
+			return nil
+		}
+		return entry
+	}
+	multiline := func(value string) *widget.Entry {
+		entry := widget.NewMultiLineEntry()
+		entry.SetMinRowsVisible(2)
+		entry.SetText(value)
+		return entry
+	}
+	display := name(sys.DisplayName)
+	description := multiline(sys.Description)
+	description.Wrapping = fyne.TextWrapWord
+	items := []*widget.FormItem{
+		widget.NewFormItem("System ID", widget.NewLabel(sys.SystemId)),
+		widget.NewFormItem("Latest version", widget.NewLabel(sys.LatestMetadataVersion())),
+		widget.NewFormItem("Display name", display),
+		widget.NewFormItem("Description", description),
+	}
+	var minimum, target, source, content *widget.Entry
+	var core *widget.Check
+	if !sys.IsInstallerUpdate() {
+		minimum = widget.NewEntry()
+		minimum.SetPlaceHolder("e.g. 1.0.0")
+		minimum.SetText(sys.MinimumCoreVersion)
+		items = append(items, widget.NewFormItem("Minimum Core version", minimum))
+	}
+	if sys.IsPackUpdate() {
+		source = multiline(strings.Join(sys.SourcePaths, "\n"))
+		content = multiline(strings.Join(sys.ContentPaths, "\n"))
+		core = widget.NewCheck("Core system", nil)
+		core.SetChecked(sys.IsCoreSystem)
+		items = append(items,
+			widget.NewFormItem("Source paths", source),
+			widget.NewFormItem("Content paths", content),
+			widget.NewFormItem("", widget.NewLabel("One path per line. Clear a list to remove its paths.")),
+			widget.NewFormItem("", core),
+		)
+	} else if sys.IsPluginUpdate() {
+		target = name(sys.TargetPluginName)
+		items = append(items, widget.NewFormItem("Target plugin", target))
+	}
+
+	changed := func(entry *widget.Entry, original string) *string {
+		if entry == nil || entry.Text == original {
+			return nil
+		}
+		text := strings.TrimSpace(entry.Text)
+		if text == strings.TrimSpace(original) {
+			return nil
+		}
+		return &text
+	}
+	return items, func() api.SystemMetadataPatch {
+		patch := api.SystemMetadataPatch{
+			MetadataVersion:    sys.LatestMetadataVersion(),
+			DisplayName:        changed(display, sys.DisplayName),
+			Description:        changed(description, sys.Description),
+			MinimumCoreVersion: changed(minimum, sys.MinimumCoreVersion),
+			TargetPluginName:   changed(target, sys.TargetPluginName),
+		}
+		if core != nil {
+			if checked := core.Checked; checked != sys.IsCoreSystem {
+				patch.IsCoreSystem = &checked
+			}
+			patch.SourcePaths = changedPaths(source.Text, sys.SourcePaths)
+			patch.ContentPaths = changedPaths(content.Text, sys.ContentPaths)
+		}
+		return patch
+	}
+}
+
+func changedPaths(text string, original []string) []string {
+	if text == strings.Join(original, "\n") {
+		return nil
+	}
+	paths := []string{}
+	for line := range strings.SplitSeq(text, "\n") {
+		if path := strings.TrimSpace(line); path != "" {
+			paths = append(paths, path)
 		}
 	}
-	return result
+	if slices.Equal(paths, original) {
+		return nil
+	}
+	return paths
 }
 
-func (g *GUIApp) patchSystem(win fyne.Window, systemId string, regData api.SystemRegistrationData, appendStatus func(string, ...any)) {
-	appendStatus("Fetching challenge for editing %s...", systemId)
-	challenge, err := api.GetPublishChallenge(systemId)
-	if err != nil {
-		appendStatus("Error fetching challenge: %v", err)
+func (g *GUIApp) changeSystem(session context.Context, systemID, action string, apply func(context.Context, string) error, refreshList func(), appendStatus func(string, ...any)) {
+	if session == nil || session.Err() != nil || session != g.publisherContext || g.releaseBrowser == nil {
 		return
 	}
-
-	appendStatus("Please touch your YubiKey to sign the edit request...")
-	sig, err := g.performPIVSign(win, challenge, appendStatus, nil)
-	if err != nil {
-		appendStatus("Failed to sign challenge: %v", err)
-		return
-	}
-
-	err = api.PatchSystem(systemId, sig, regData)
-	if err != nil {
-		appendStatus("Failed to update system: %v", err)
-		return
-	}
-	appendStatus("Successfully updated %s", systemId)
-}
-
-func (g *GUIApp) deleteSystem(win fyne.Window, systemId string, refreshList func(), appendStatus func(string, ...any)) {
-	go func() {
-		appendStatus("Fetching challenge for deleting %s...", systemId)
-		challenge, err := api.GetPublishChallenge(systemId)
+	g.releaseBrowser.signed(func(ctx context.Context, sign func(string) (string, error)) (func(), error) {
+		appendStatus("%s · %s · Requesting publisher challenge", systemID, action)
+		challenge, err := api.RequestPublishChallenge(ctx, systemID)
 		if err != nil {
-			appendStatus("Error fetching challenge: %v", err)
-			return
+			return nil, err
 		}
-
-		appendStatus("Please touch your YubiKey to sign the delete request...")
-		sig, err := g.performPIVSign(win, challenge, appendStatus, nil)
+		sig, err := sign(challenge.Challenge)
 		if err != nil {
-			appendStatus("Failed to sign challenge: %v", err)
-			return
+			return nil, err
 		}
-
-		err = api.DeleteSystem(systemId, sig)
-		if err != nil {
-			appendStatus("Failed to delete system: %v", err)
-			return
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		appendStatus("Successfully deleted %s", systemId)
-		if refreshList != nil {
-			fyne.Do(refreshList)
+		if err := apply(ctx, sig); err != nil {
+			return nil, err
 		}
-	}()
-}
-
-func (g *GUIApp) deleteSystemVersion(win fyne.Window, systemId, version string, refreshList func(), appendStatus func(string, ...any)) {
-	go func() {
-		appendStatus("Fetching challenge for deleting %s v%s...", systemId, version)
-		challenge, err := api.GetPublishChallenge(systemId)
-		if err != nil {
-			appendStatus("Error fetching challenge: %v", err)
-			return
-		}
-
-		appendStatus("Please touch your YubiKey to sign the version delete request...")
-		sig, err := g.performPIVSign(win, challenge, appendStatus, nil)
-		if err != nil {
-			appendStatus("Failed to sign challenge: %v", err)
-			return
-		}
-
-		err = api.DeleteSystemVersion(systemId, version, sig)
-		if err != nil {
-			appendStatus("Failed to delete version: %v", err)
-			return
-		}
-		appendStatus("Successfully deleted %s v%s", systemId, version)
-		if refreshList != nil {
-			fyne.Do(refreshList)
-		}
-	}()
+		return func() {
+			appendStatus("%s · %s completed", systemID, action)
+			if refreshList != nil {
+				refreshList()
+			}
+		}, nil
+	})
 }

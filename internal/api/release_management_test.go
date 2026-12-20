@@ -26,7 +26,14 @@ func managementTarget(scope, kind, action string) (ReleaseAction, string) {
 	prefix := "systems/" + in.Plugin + "/v2/"
 	if scope == "public-demo" {
 		in.Plugin = "GorgeousLoadingScreens"
-		prefix = "public/demos/GorgeousLoadingscreens/"
+		folder := "examples"
+		switch kind {
+		case "demo":
+			folder = "demos"
+		case "encrypted-plugin":
+			folder = "plugins"
+		}
+		prefix = "public/" + folder + "/GorgeousLoadingscreens/"
 	}
 	if scope == "integration-pack" {
 		prefix = "integration-packs/Core/Bridge/v2/"
@@ -36,6 +43,9 @@ func managementTarget(scope, kind, action string) (ReleaseAction, string) {
 	}
 	if action == "register" {
 		in.Artifacts = []UploadArtifact{{Name: "Release.zip", Path: "private-local-info", Size: 42, SHA256: strings.Repeat("a", 64)}}
+		if scope == "public-demo" {
+			in.Artifacts[0].Kind = kind
+		}
 	}
 	return in, prefix + "Release.zip"
 }
@@ -87,7 +97,7 @@ func TestRegistryMatrix(t *testing.T) {
 						switch r.URL.Path {
 						case "/releases/manage-challenge":
 							var sent ReleaseAction
-							if err := json.Unmarshal(body, &sent); err != nil || sent.Action != action || sent.Plugin != plugin || sent.Scope != scope || sent.Kind != kind || sent.PackID != in.PackID || sent.Version != in.Version || len(sent.Artifacts) != len(keys) {
+							if err := json.Unmarshal(body, &sent); err != nil || sent.Action != action || sent.Plugin != plugin || sent.Scope != scope || sent.Kind != kind || sent.PackID != in.PackID || sent.Version != in.Version || len(sent.Artifacts) != len(keys) || strings.Count(string(body), `"kind":`) != 1 {
 								t.Errorf("wrong scope request: %s", body)
 							}
 							out.Encode(map[string]any{"Success": true, "ChallengeId": "fixture-id", "Challenge": message, "Keys": keys, "Scope": scope, "Action": action})

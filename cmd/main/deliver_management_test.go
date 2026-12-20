@@ -18,10 +18,11 @@ import (
 
 	aeszip "github.com/yeka/zip"
 	"gorgeous-installer/internal/api"
+	"gorgeous-installer/internal/publishing"
 )
 
-func TestDeliveryActionsAcrossAllKinds(t *testing.T) {
-	_, file := deliveryFixture(t)
+func encryptedDeliveryZIP(t *testing.T) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	writer := aeszip.NewWriter(&buf)
 	payload, err := writer.Encrypt("Test/Test.uplugin", "fixture", aeszip.AES256Encryption)
@@ -34,8 +35,13 @@ func TestDeliveryActionsAcrossAllKinds(t *testing.T) {
 	if err = writer.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return buf.Bytes()
+}
+
+func TestDeliveryActionsAcrossAllKinds(t *testing.T) {
+	_, file := deliveryFixture(t)
 	pluginArchive := filepath.Join(t.TempDir(), "plugin.zip")
-	if err := os.WriteFile(pluginArchive, buf.Bytes(), 0600); err != nil {
+	if err := os.WriteFile(pluginArchive, encryptedDeliveryZIP(t), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GORGEOUS_OFFLINE", "1")
@@ -115,6 +121,10 @@ func TestIntegrationUpdateOverLocalHTTPS(t *testing.T) {
 		switch r.URL.Path {
 		case "/releases/upload-challenge", "/releases/manage-challenge":
 			id, msg, action := "upload-id", upload, ""
+			var request api.ReleaseAction
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Artifacts) != 2 || request.Artifacts[0].Kind != "" || request.Artifacts[1].Kind != "" {
+				t.Error("unexpected private artifact fields")
+			}
 			if r.URL.Path == "/releases/manage-challenge" {
 				if puts.Load() != 2 {
 					t.Error("registered before all uploads completed")
@@ -187,6 +197,127 @@ func TestIntegrationUpdateOverLocalHTTPS(t *testing.T) {
 	})
 	if code != 0 || calls != 2 || puts.Load() != 2 || !strings.Contains(output.String(), "Registry register completed") || os.Getenv("GORGEOUS_ALLOW_NETWORK") != "" {
 		t.Fatalf("unexpected delivery result %d: %s", code, output.String())
+	}
+}
+
+func TestMixedPublicDeliveryOverLocalHTTPS(t *testing.T) {
+	manifest, _ := deliveryFixture(t)
+	release, err := publishing.LoadRelease(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	products := []struct {
+		name, kind string
+		body       []byte
+	}{
+		{"Lab.exe", "example", []byte("installer")},
+		{"Plugin.zip", "plugin", encryptedDeliveryZIP(t)},
+	}
+	for _, product := range products {
+		checksum := []byte(fmt.Sprintf("%x  %s\n", sha256.Sum256(product.body), product.name))
+		for suffix, data := range map[string][]byte{"": product.body, ".sha256": checksum} {
+			name := product.name + suffix
+			if err := os.WriteFile(filepath.Join(filepath.Dir(manifest), name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			release.Artifacts = append(release.Artifacts, publishing.Artifact{Path: name, Kind: product.kind, Size: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+		}
+	}
+	save := func() {
+		b, err := json.Marshal(release)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifest, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	kinds := []string{"demo", "example", "encrypted-plugin"}
+	folders := []string{"demos", "examples", "plugins"}
+	groups, err := (deliveryOptions{release: manifest, action: "update", version: "2"}).plan()
+	if err != nil || len(groups) != 3 {
+		t.Fatalf("registry groups: %v, %v", groups, err)
+	}
+	batch, err := deliveryBatch(groups)
+	if err != nil || len(batch.Artifacts) != 6 {
+		t.Fatalf("update did not consolidate the inventory: %v", err)
+	}
+	var keys []string
+	message := "Gorgeous Release Upload\nChallenge mixed-id\nScope public-demo"
+	for i, a := range release.Artifacts {
+		key := "public/" + folders[i/2] + "/GorgeousLoadingscreens/" + a.Path
+		keys = append(keys, key)
+		message += fmt.Sprintf("\n%s %d %s", a.SHA256, a.Size, key)
+		if got, err := api.ReleaseUploadKey(batch, a.Path); err != nil || got != key || groups[i/2].Kind != kinds[i/2] {
+			t.Fatalf("update preview %s, expected %s", got, key)
+		}
+	}
+	var puts atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		out := json.NewEncoder(w)
+		switch r.URL.Path {
+		case "/releases/upload-challenge":
+			var upload api.ReleaseUpload
+			body, err := io.ReadAll(r.Body)
+			if err != nil || json.Unmarshal(body, &upload) != nil || upload.Scope != "public-demo" || upload.Plugin != release.Slug || len(upload.Artifacts) != 6 || bytes.Contains(body, []byte(`"key"`)) || bytes.Count(body, []byte(`"kind"`)) != 6 {
+				t.Error("wrong mixed upload challenge")
+			}
+			for i, a := range upload.Artifacts {
+				if i >= 6 || a.Kind != kinds[i/2] || a.Name != release.Artifacts[i].Path {
+					t.Errorf("wrong artifact: %#v", a)
+				}
+			}
+			out.Encode(map[string]any{"Success": true, "ChallengeId": "mixed-id", "Scope": "public-demo", "Keys": keys, "Challenge": message})
+		case "/releases/upload-urls":
+			var grants []map[string]any
+			for i, a := range release.Artifacts {
+				b, err := os.ReadFile(filepath.Join(filepath.Dir(manifest), a.Path))
+				if err != nil {
+					t.Error(err)
+				}
+				digest := sha256.Sum256(b)
+				grants = append(grants, map[string]any{"Name": a.Path, "Key": keys[i], "UploadUrl": server.URL + "/objects/" + a.Path, "Headers": map[string]string{"x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(digest[:])}})
+			}
+			out.Encode(map[string]any{"Success": true, "Uploads": grants})
+		default:
+			if r.Method != "PUT" || !strings.HasPrefix(r.URL.Path, "/objects/") {
+				t.Error("unexpected request", r.URL.Path)
+			}
+			puts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	prev, transport := api.BaseURL, http.DefaultTransport
+	api.BaseURL, http.DefaultTransport = server.URL, server.Client().Transport
+	defer func() { api.BaseURL, http.DefaultTransport = prev, transport }()
+	t.Setenv("GORGEOUS_OFFLINE", "")
+	t.Setenv("GORGEOUS_ALLOW_NETWORK", "")
+	var output bytes.Buffer
+	calls := 0
+	code := runDelivery(context.Background(), []string{"--release", manifest, "--upload", "--allow-network"}, &output, &output, func(text string) (string, error) {
+		calls++
+		if text != message {
+			t.Fatal("wrong signed text")
+		}
+		return "signed", nil
+	})
+	if code != 0 || calls != 1 || puts.Load() != 6 {
+		t.Fatalf("delivery returned %d: %s", code, output.String())
+	}
+	for _, key := range keys {
+		if !strings.Contains(output.String(), key) {
+			t.Errorf("missing preview: %s", key)
+		}
+	}
+	for _, wrong := range []string{"", "unknown", "example", "encrypted-plugin"} {
+		release.Artifacts[1].Kind = wrong
+		save()
+		if _, err := publishing.LoadRelease(manifest); err == nil {
+			t.Errorf("accepted invalid demo checksum kind %q", wrong)
+		}
 	}
 }
 

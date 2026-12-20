@@ -68,34 +68,28 @@ func (opt deliveryOptions) plan() ([]api.ReleaseAction, error) {
 		return nil, err
 	}
 	base.Plugin, base.Scope = r.Slug, "public-demo"
-	// A prepared suite can contain several release types in the same folder.
-	// Preserve each type on the registry, including its matching sidecars.
+	// Deliver an inventory in one challenge. The registry still needs one
+	// action per kind, even when two kinds use the same public folder.
 	indices := map[string]int{}
 	var groups []api.ReleaseAction
 	for _, a := range r.Artifacts {
-		kind := a.Kind
-		if kind == "plugin" {
-			kind = "encrypted-plugin"
+		kind := a.PublicKind(opt.kind)
+		if opt.kind != "" && kind != opt.kind {
+			continue
 		}
-		if opt.kind != "" {
-			if kind == "example" && (opt.kind == "content-example" || opt.kind == "project-example" || opt.kind == "game-feature-example") {
-				kind = opt.kind
-			}
-			if kind != opt.kind {
-				continue
-			}
-		} else if opt.action == "deliver" {
-			kind = ""
+		group := kind
+		if opt.action == "deliver" {
+			group = opt.kind
 		}
-		i, ok := indices[kind]
+		i, ok := indices[group]
 		if !ok {
 			i = len(groups)
-			indices[kind] = i
-			base.Kind = kind
+			indices[group] = i
+			base.Kind = group
 			groups = append(groups, base)
 		}
 		groups[i].Artifacts = append(groups[i].Artifacts, api.UploadArtifact{
-			Path: filepath.Join(filepath.Dir(opt.release), filepath.FromSlash(a.Path)),
+			Kind: kind, Path: filepath.Join(filepath.Dir(opt.release), filepath.FromSlash(a.Path)),
 			Name: filepath.Base(a.Path), Size: a.Size, SHA256: a.SHA256,
 		})
 	}
@@ -143,7 +137,7 @@ func (opt *deliveryOptions) validate() error {
 		return errors.New("registry actions require --kind")
 	}
 	if opt.action == "deliver" {
-		input := api.ReleaseUpload{Scope: opt.scope, Plugin: opt.plugin, Version: opt.version, PackID: opt.pack}
+		input := api.ReleaseUpload{Scope: opt.scope, Kind: opt.kind, Plugin: opt.plugin, Version: opt.version, PackID: opt.pack}
 		for _, path := range opt.files {
 			if _, err := api.ReleaseUploadKey(input, filepath.Base(path)); err != nil {
 				return err
@@ -154,6 +148,12 @@ func (opt *deliveryOptions) validate() error {
 }
 
 func previewDelivery(out io.Writer, action string, groups []api.ReleaseAction) error {
+	if action == "update" {
+		if _, err := deliveryBatch(groups); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "One signature approves the upload. Each release type needs a separate registration signature.")
+	}
 	for _, in := range groups {
 		if err := api.CheckReleaseFiles(in); err != nil {
 			return err
@@ -172,9 +172,6 @@ func previewDelivery(out io.Writer, action string, groups []api.ReleaseAction) e
 		if action == "delete" {
 			fmt.Fprintln(out, "Retire registry metadata and retain the stored files.")
 		}
-		if action == "update" {
-			fmt.Fprintln(out, "Upload the files, then register their verified hashes. A separate signature is required for each step.")
-		}
 		for _, a := range in.Artifacts {
 			key, err := api.ReleaseUploadKey(in.Upload(), a.Name)
 			if err != nil {
@@ -186,23 +183,47 @@ func previewDelivery(out io.Writer, action string, groups []api.ReleaseAction) e
 	return nil
 }
 
-func executeDelivery(ctx context.Context, action string, groups []api.ReleaseAction, out, diagnostic io.Writer, sign deliverySigner) error {
-	for _, in := range groups {
-		if action == "deliver" || action == "update" {
-			fmt.Fprintf(diagnostic, "Authorize delivery of %s %s\n", in.Plugin, in.Kind)
-			err := api.UploadRelease(ctx, in.Upload(), sign, func(name string, sent, total int64) {
-				if sent == 0 {
-					fmt.Fprintf(diagnostic, "Sending %s (%d bytes)\n", name, total)
-				}
-			})
-			if err != nil {
-				return err
+func deliveryBatch(groups []api.ReleaseAction) (api.ReleaseUpload, error) {
+	if len(groups) == 0 {
+		return api.ReleaseUpload{}, errors.New("select release files to upload")
+	}
+	batch := groups[0].Upload()
+	if len(groups) > 1 {
+		batch.Kind, batch.Artifacts = "", nil
+		for _, group := range groups {
+			if group.Scope != "public-demo" || group.Plugin != groups[0].Plugin {
+				return api.ReleaseUpload{}, errors.New("only public files of one plugin can share a delivery")
 			}
-			fmt.Fprintf(out, "Uploaded %d files.\n", len(in.Artifacts))
+			batch.Artifacts = append(batch.Artifacts, group.Artifacts...)
 		}
+	}
+	if len(batch.Artifacts) < 1 || len(batch.Artifacts) > 64 {
+		return api.ReleaseUpload{}, errors.New("select 1 to 64 release files")
+	}
+	return batch, nil
+}
+
+func executeDelivery(ctx context.Context, action string, groups []api.ReleaseAction, out, diagnostic io.Writer, sign deliverySigner) error {
+	if action == "deliver" || action == "update" {
+		batch, err := deliveryBatch(groups)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(diagnostic, "Authorize delivery of %d files for %s\n", len(batch.Artifacts), batch.Plugin)
+		err = api.UploadRelease(ctx, batch, sign, func(name string, sent, total int64) {
+			if sent == 0 {
+				fmt.Fprintf(diagnostic, "Sending %s (%d bytes)\n", name, total)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Uploaded %d files.\n", len(batch.Artifacts))
 		if action == "deliver" {
-			continue
+			return nil
 		}
+	}
+	for _, in := range groups {
 		fmt.Fprintf(diagnostic, "Authorize %s for %s %s\n", in.Action, in.Plugin, in.Kind)
 		records, err := api.ManageRelease(ctx, in, sign)
 		if err != nil {
@@ -227,7 +248,7 @@ func runDelivery(ctx context.Context, args []string, out, diagnostic io.Writer, 
 	flags := flag.NewFlagSet("deliver", flag.ContinueOnError)
 	flags.SetOutput(diagnostic)
 	flags.StringVar(&opt.action, "action", "deliver", "deliver, list, register, update (upload and register), promote, or delete (metadata only)")
-	flags.StringVar(&opt.kind, "kind", "", "Release kind, implying a scope. Examples include integration-pack, plugin-update, installer-binary and demo")
+	flags.StringVar(&opt.kind, "kind", "", "Release kind determines the destination. Public kinds include demo, example and encrypted-plugin")
 	flags.BoolVar(&opt.apply, "apply", false, "Execute a registry action after its preview, including uploads for update")
 	flags.StringVar(&opt.release, "release", "", "Prepared public release.json with SHA-256 sidecars")
 	flags.Func("file", "ZIP, EXE, TAR.GZ or SHA-256 sidecar. Repeat for multiple files", func(path string) error {
@@ -237,7 +258,7 @@ func runDelivery(ctx context.Context, args []string, out, diagnostic io.Writer, 
 		opt.files = append(opt.files, path)
 		return nil
 	})
-	flags.StringVar(&opt.scope, "scope", "", "File destination (public-demo, system or integration-pack)")
+	flags.StringVar(&opt.scope, "scope", "", "File destination (public-demo, system or integration-pack). Public files default to demos without --kind")
 	flags.StringVar(&opt.plugin, "plugin", "", "Plugin identifier for --file")
 	flags.StringVar(&opt.version, "version", "", "Registry version or private upload version")
 	flags.StringVar(&opt.pack, "pack-id", "", "Integration pack identifier")

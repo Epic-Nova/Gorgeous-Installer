@@ -354,8 +354,9 @@ type GUIApp struct {
 	toastLayout *toastLayout
 
 	deliveryProfile, registrationProfile, registrationFile *widget.Entry
-	deliveryFields, registrationFields, registryFields     *releaseFields
-	registrationFromProfile                                *widget.Check
+	deliveryFields, registrationFields                     *releaseFields
+	registrationFromProfile, registrationUpload            *widget.Check
+	releaseBrowser                                         *releaseBrowser
 	stopDelivery                                           context.CancelFunc
 	publisherContext                                       context.Context
 	revokePublisher                                        context.CancelFunc

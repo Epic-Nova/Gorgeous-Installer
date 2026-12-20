@@ -88,8 +88,11 @@ Use a terminal for the hidden plugin ZIP password prompt and confirmation. Use `
 
 ```sh
 gorgeous-installer deliver --release "Exports/release.json"
-gorgeous-installer deliver --file "Exports/Manual.zip" --scope public-demo --plugin GorgeousLoadingscreens
+gorgeous-installer deliver --file "Exports/Manual.zip" --kind example --plugin GorgeousLoadingscreens
+gorgeous-installer deliver --file "Exports/Plugin.zip" --kind encrypted-plugin --plugin GorgeousLoadingscreens
 ```
+
+For individual public files, choose `--kind demo`, `--kind example` or `--kind encrypted-plugin` to preview the matching public folder. Legacy commands using `--scope public-demo` alone select the demo folder. A prepared release reads each type from its manifest.
 
 For a single file, an adjacent `.sha256` is included when present. For `--scope system`, specify `--version`. For `--scope integration-pack`, specify `--version` and `--pack-id`. To authorize and upload, add both `--upload` and `--allow-network` and enter the PIV Slot 9C PIN at the hidden terminal prompt. `--offline` blocks uploads. The exit code is `0` on success, `1` for I/O or authorization failures and `2` for invalid flags.
 

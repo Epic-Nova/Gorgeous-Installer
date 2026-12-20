@@ -81,19 +81,16 @@ func planReleaseFiles(request deliveryInput, register bool) (*deliveryPlan, erro
 			return nil, errors.New("plugin must match the release manifest")
 		}
 		action.Scope, action.Plugin = "public-demo", r.Slug
-		match := request.mode
-		switch match {
-		case "encrypted-plugin":
-			match = "plugin"
-		case "game-feature-example", "content-example", "project-example":
-			match = "example"
+		if request.mode == deliveryInventory {
+			action.Kind = ""
 		}
 		for _, a := range r.Artifacts {
-			if request.mode != deliveryInventory && a.Kind != match {
+			kind := a.PublicKind(action.Kind)
+			if action.Kind != "" && action.Kind != kind {
 				continue
 			}
 			files = append(files, api.UploadArtifact{
-				Name: filepath.Base(a.Path), Path: filepath.Join(filepath.Dir(path), a.Path), Size: a.Size, SHA256: a.SHA256,
+				Name: filepath.Base(a.Path), Path: filepath.Join(filepath.Dir(path), a.Path), Size: a.Size, SHA256: a.SHA256, Kind: kind,
 			})
 		}
 		if len(files) == 0 {
@@ -263,12 +260,12 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 		if kind == deliveryInventory || public && useProfile.Checked {
 			manifestRow.Show()
 			fileRow.Hide()
-			hint.SetText("Public downloads from Prepare. Check the preview to verify every file and its SHA-256.")
+			hint.SetText("Prepare sorts public files into demos, examples and plugins. Review each destination and SHA-256 before signing.")
 		} else {
 			manifestRow.Hide()
 			fileRow.Show()
 			if public {
-				hint.SetText("Anyone can download these files. Existing public filenames are shared across versions.")
+				hint.SetText("The selected release type determines the public folder. Matching filenames in that folder are shared across versions.")
 			} else {
 				hint.SetText("Private storage. Adjacent .sha256 files are included automatically.")
 			}
@@ -334,7 +331,7 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 		if pending || plan == nil {
 			return
 		}
-		if g.stopDelivery != nil {
+		if g.stopDelivery != nil || g.releaseBrowser != nil && g.releaseBrowser.busy {
 			dialog.ShowInformation("Request in progress", "Wait for the current publisher request to finish.", win)
 			return
 		}
@@ -383,6 +380,7 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 					}
 					return g.performPIVSign(win, challenge, appendStatus, stopUpload)
 				}
+				var registered []api.StoredRelease
 				uploaded, err := plan.execute(ctx, func() error {
 					return api.UploadRelease(ctx, plan.upload, sign, func(name string, sent, total int64) {
 						if total <= 0 {
@@ -398,7 +396,8 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 					})
 				}, func() error {
 					fyne.Do(func() { setStatus("Registering version", gtPrimary); progress.Hide() })
-					_, err := api.ManageRelease(ctx, *plan.register, sign)
+					var err error
+					registered, err = api.ManageRelease(ctx, *plan.register, sign)
 					return err
 				})
 				cancelled := ctx.Err() != nil
@@ -432,9 +431,18 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 						return
 					}
 					if register {
+						if b := g.releaseBrowser; b != nil && b.loaded && session.Err() == nil {
+							b.replaceStream(*plan.register, registered)
+							b.source = registrySource
+							b.render()
+						}
 						setStatus("Registered  ·  "+plan.summary(), accentSuccess)
 						appendStatus("Registered %s", targetCaption(*plan.register))
 						return
+					}
+					if b := g.releaseBrowser; b != nil && b.loaded && session.Err() == nil {
+						b.warning = "Files uploaded · refresh inventory"
+						b.render()
 					}
 					setStatus("Uploaded  ·  "+plan.summary(), accentSuccess)
 					appendStatus("Delivered %d verified files for %s", len(plan.keys), plan.upload.Plugin)
@@ -453,6 +461,7 @@ func (g *GUIApp) buildDeliveryPanel(win fyne.Window, appendStatus func(string, .
 		g.registrationProfile = profile
 		g.registrationFile = file
 		g.registrationFromProfile = useProfile
+		g.registrationUpload = uploadFirst
 	} else {
 		g.deliveryProfile, g.deliveryFields = profile, fields
 	}
