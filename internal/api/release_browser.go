@@ -13,6 +13,7 @@ import (
 type ReleaseInventory struct {
 	Releases           []StoredRelease
 	Objects            []PublicReleaseObject
+	InventoryToken     string
 	Truncated          bool
 	StorageUnavailable bool
 }
@@ -51,6 +52,9 @@ func (o PublicReleaseObject) Target() (StoredRelease, error) {
 }
 
 func (inv ReleaseInventory) validate() error {
+	if inv.InventoryToken != "" && (!storedDigest.MatchString(inv.InventoryToken) || inv.Truncated || inv.StorageUnavailable) {
+		return errors.New("invalid release inventory token. Refresh the inventory")
+	}
 	if len(inv.Releases) > 500 || len(inv.Objects) > 1500 {
 		return errors.New("release browser inventory exceeds the response limits")
 	}

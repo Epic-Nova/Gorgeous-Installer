@@ -34,16 +34,21 @@ type releaseBrowser struct {
 	selected, source                      string
 	loaded, serviceLoaded, busy, fetching bool
 	warning, serviceError                 string
+	busyText                              string
 
-	search      *widget.Entry
-	surface     *container.ThemeOverride
-	kind, order *widget.Select
-	refresh     *widget.Button
-	filters     map[string]*widget.Button
-	list        *widget.List
-	inspector   *fyne.Container
-	empty       *fyne.Container
-	status      *widget.Label
+	search                                *widget.Entry
+	surface                               *container.ThemeOverride
+	kind, order                           *widget.Select
+	refresh                               *widget.Button
+	filters                               map[string]*widget.Button
+	list                                  *widget.List
+	inspector                             *fyne.Container
+	empty                                 *fyne.Container
+	status                                *widget.Label
+	selectFiles, selectAll, registerBatch *widget.Button
+	batchBar                              *fyne.Container
+	batchSummary                          *widget.Label
+	marked                                map[string]bool
 }
 
 func browserLine(value string, bold bool) *widget.Label {
@@ -75,6 +80,9 @@ func (b *releaseBrowser) view() fyne.CanvasObject {
 	sources := container.NewHBox()
 	for _, source := range []string{allReleases, registrySource, storageSource, serviceSource} {
 		button := widget.NewButton(source, func() {
+			if source != storageSource {
+				b.marked = nil
+			}
 			b.source = source
 			b.render()
 			if source == serviceSource && !b.serviceLoaded {
@@ -103,11 +111,12 @@ func (b *releaseBrowser) view() fyne.CanvasObject {
 	b.kind.OnChanged = b.search.OnChanged
 	b.order.OnChanged = b.search.OnChanged
 	toolbar := container.NewBorder(nil, nil, nil, container.NewHBox(b.kind, b.order, b.refresh), b.search)
-	header := container.NewVBox(toolbar, container.NewBorder(nil, nil, sources, nil, b.status))
+	b.setupBatch()
+	header := container.NewVBox(toolbar, container.NewBorder(nil, nil, sources, b.selectFiles, b.status))
 	center := container.NewStack(b.list, b.empty)
 	split := container.NewHSplit(newGTRoundedSurface(gtBg0, 8, center), newGTRoundedSurface(gtBg2, 8, container.NewPadded(b.inspector)))
 	split.Offset = .62
-	b.surface = publisherSurface(container.NewPadded(container.NewBorder(header, nil, nil, nil, split)))
+	b.surface = publisherSurface(container.NewPadded(container.NewBorder(header, b.batchBar, nil, nil, split)))
 	b.render()
 	return b.surface
 }
@@ -115,7 +124,7 @@ func (b *releaseBrowser) view() fyne.CanvasObject {
 func (b *releaseBrowser) message() string {
 	switch {
 	case b.busy:
-		return "Waiting for signed access…"
+		return b.busyText
 	case b.warning != "":
 		return b.warning
 	case b.inventory.StorageUnavailable:
@@ -151,6 +160,7 @@ func (b *releaseBrowser) render() {
 		}
 	}
 	sortReleaseEntries(b.rows, b.order.Selected)
+	b.batchControls(counts[storageSource])
 	for source, button := range b.filters {
 		label := source
 		if source == storageSource && b.inventory.Truncated {
@@ -266,6 +276,7 @@ type browserRow struct {
 	name, meta *widget.Label
 	metric     *canvas.Text
 	icon       *widget.Icon
+	check      *widget.Check
 	more       *widget.Button
 	menu       func(fyne.Position)
 }
@@ -275,6 +286,8 @@ func newBrowserRow() *browserRow {
 		icon: widget.NewIcon(theme.FileIcon()), metric: newGTLabel(""),
 		more: widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), nil)}
 	row.ExtendBaseWidget(row)
+	row.check = widget.NewCheck("", nil)
+	row.check.Hide()
 	row.more.Importance = widget.LowImportance
 	row.more.OnTapped = func() {
 		pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(row.more)
@@ -284,7 +297,7 @@ func newBrowserRow() *browserRow {
 }
 
 func (r *browserRow) CreateRenderer() fyne.WidgetRenderer {
-	file := container.NewCenter(container.NewPadded(r.icon))
+	file := container.NewCenter(container.NewStack(container.NewPadded(r.icon), r.check))
 	r.metric.Alignment = fyne.TextAlignTrailing
 	size := container.NewCenter(container.NewGridWrap(fyne.NewSize(82, 20), r.metric))
 	labels := container.New(layout.NewCustomPaddedVBoxLayout(-9), r.name, r.meta)
@@ -295,6 +308,31 @@ func (r *browserRow) TappedSecondary(e *fyne.PointEvent) { r.menu(e.AbsolutePosi
 
 func (r *browserRow) bind(b *releaseBrowser, i int) {
 	item := b.rows[i]
+	r.check.OnChanged = nil
+	if b.marked != nil && item.source == storageSource && !b.uncertain(item) {
+		r.icon.Hide()
+		r.check.Show()
+		r.check.SetChecked(b.marked[item.file.Key])
+		if b.busy {
+			r.check.Disable()
+		} else {
+			r.check.Enable()
+		}
+		r.check.OnChanged = func(checked bool) {
+			if b.marked == nil {
+				return
+			}
+			if checked {
+				b.marked[item.file.Key] = true
+			} else {
+				delete(b.marked, item.file.Key)
+			}
+			b.selectionCount()
+		}
+	} else {
+		r.check.Hide()
+		r.icon.Show()
+	}
 	r.name.SetText(item.file.Name)
 	meta := []string{releaseKindLabel(item.record.Kind)}
 	if item.source == storageSource {
@@ -401,6 +439,11 @@ func (b *releaseBrowser) details(r releaseEntryView) {
 		}
 	}
 	add("SHA-256", r.file.SHA256, true)
+	if b.marked != nil {
+		b.inspector.Objects = []fyne.CanvasObject{container.NewVScroll(container.NewPadded(body))}
+		b.inspector.Refresh()
+		return
+	}
 	var more *widget.Button
 	more = widget.NewButtonWithIcon("", theme.MoreHorizontalIcon(), func() {
 		widget.ShowPopUpMenuAtRelativePosition(b.menu(r), b.win.Canvas(), fyne.NewPos(0, more.Size().Height), more)
@@ -432,6 +475,9 @@ func (b *releaseBrowser) primary(r releaseEntryView) (string, func()) {
 		}
 	}
 	if r.source == storageSource {
+		if b.inventory.InventoryToken != "" {
+			return "Register from S3…", func() { b.registerStored([]releaseEntryView{r}) }
+		}
 		return "Register files…", func() {
 			if !b.busy {
 				b.edit(r.record, false)
@@ -458,7 +504,7 @@ func (b *releaseBrowser) menu(r releaseEntryView) *fyne.Menu {
 		items = append(items, item)
 	}
 	label, action := b.primary(r)
-	if !b.uncertain(r) {
+	if !b.uncertain(r) && b.marked == nil {
 		add(label, theme.UploadIcon(), action)
 	}
 	if r.service != nil {
@@ -466,7 +512,10 @@ func (b *releaseBrowser) menu(r releaseEntryView) *fyne.Menu {
 			add("Edit details…", theme.DocumentCreateIcon(), func() { b.app.showEditDialog(*r.service, b.win, b.loadSystems, b.log) })
 		}
 	} else if r.source == storageSource {
-		if !b.uncertain(r) {
+		if !b.uncertain(r) && b.marked == nil {
+			if b.inventory.InventoryToken != "" {
+				add("Register from local files…", theme.DocumentIcon(), func() { b.edit(r.record, false) })
+			}
 			add("Upload and register…", theme.DocumentCreateIcon(), func() { b.edit(r.record, true) })
 		}
 	} else {
@@ -479,7 +528,9 @@ func (b *releaseBrowser) menu(r releaseEntryView) *fyne.Menu {
 		items = append(items, fyne.NewMenuItemSeparator())
 	}
 	add("Find related releases", theme.SearchIcon(), func() {
-		b.source = allReleases
+		if b.marked == nil {
+			b.source = allReleases
+		}
 		b.kind.SetSelectedIndex(0)
 		b.search.SetText(r.record.Plugin)
 		b.render()
@@ -521,6 +572,7 @@ func (b *releaseBrowser) open() {
 }
 
 func (b *releaseBrowser) clear() {
+	b.marked = nil
 	b.inventory = api.ReleaseInventory{}
 	b.systems = nil
 	b.loaded, b.serviceLoaded, b.busy, b.fetching = false, false, false, false
@@ -558,6 +610,10 @@ func (b *releaseBrowser) loadSystems() {
 }
 
 func (b *releaseBrowser) signed(work func(context.Context, func(string) (string, error)) (func(), error)) {
+	b.request("Waiting for signed access…", work)
+}
+
+func (b *releaseBrowser) request(message string, work func(context.Context, func(string) (string, error)) (func(), error)) {
 	ctx := b.app.publisherContext
 	if b.app.stopDelivery != nil {
 		dialog.ShowInformation("Request in progress", "Wait for the current publisher request to finish.", b.win)
@@ -567,6 +623,7 @@ func (b *releaseBrowser) signed(work func(context.Context, func(string) (string,
 		return
 	}
 	b.busy = true
+	b.busyText = message
 	b.warning = ""
 	b.render()
 	go func() {
@@ -602,7 +659,7 @@ func (b *releaseBrowser) load() {
 	}
 	b.signed(func(ctx context.Context, sign func(string) (string, error)) (func(), error) {
 		next, err := api.BrowseReleases(ctx, sign)
-		return func() { b.inventory = next; b.loaded = true }, err
+		return func() { b.acceptInventory(next) }, err
 	})
 }
 

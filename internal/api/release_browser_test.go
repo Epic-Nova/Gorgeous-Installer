@@ -20,8 +20,13 @@ func TestBrowseReleasesOverLocalHTTPS(t *testing.T) {
 			records = append(records, StoredRelease{Scope: scope, Kind: kind, Plugin: action.canonicalPlugin(), PackID: action.PackID, Version: "v2", Current: true, Artifacts: []StoredArtifact{{Name: "Release.zip", Key: key, Size: 42, SHA256: strings.Repeat("b", 64)}}})
 		}
 	}
-	for _, unavailable := range []bool{false, true} {
-		t.Run(map[bool]string{true: "registry-only", false: "with-public-objects"}[unavailable], func(t *testing.T) {
+	for _, mode := range []string{"registry-only", "truncated", "with-public-objects"} {
+		t.Run(mode, func(t *testing.T) {
+			unavailable, truncated := mode == "registry-only", mode == "truncated"
+			var token string
+			if !unavailable && !truncated {
+				token = strings.Repeat("c", 64)
+			}
 			objects := []PublicReleaseObject{}
 			if !unavailable {
 				for _, key := range []string{"public/demos/Core/Preview.tar.gz", "public/examples/Core/Lab.exe.sha256", "public/plugins/Core/Core.zip"} {
@@ -45,7 +50,7 @@ func TestBrowseReleasesOverLocalHTTPS(t *testing.T) {
 					if err := json.Unmarshal(body, &proof); err != nil || len(proof) != 2 || proof["challenge_id"] != browserFixtureID || proof["signature"] != "signed" {
 						t.Error("incorrect proof")
 					}
-					out.Encode(map[string]any{"Success": true, "Releases": records, "Objects": objects, "Truncated": true, "StorageUnavailable": unavailable})
+					out.Encode(map[string]any{"Success": true, "Releases": records, "Objects": objects, "Truncated": truncated, "StorageUnavailable": unavailable, "InventoryToken": token})
 				default:
 					t.Error("unexpected browser route", r.URL.Path)
 				}
@@ -58,7 +63,7 @@ func TestBrowseReleasesOverLocalHTTPS(t *testing.T) {
 				signed++
 				return "signed", nil
 			})
-			if err != nil || signed != 1 || !inv.Truncated || inv.StorageUnavailable != unavailable || len(inv.Releases) != 14 || len(inv.Objects) != len(objects) {
+			if err != nil || signed != 1 || inv.Truncated != truncated || inv.StorageUnavailable != unavailable || inv.InventoryToken != token || len(inv.Releases) != 14 || len(inv.Objects) != len(objects) {
 				t.Fatalf("invalid inventory or signature count: %v", err)
 			}
 			for i, obj := range inv.Objects {
@@ -101,6 +106,9 @@ func TestBrowserRefusesInvalidTargetsAndSizes(t *testing.T) {
 	}
 	bad := StoredRelease{Scope: "public-demo", Kind: "example", Plugin: "Core", Version: "v1", Artifacts: []StoredArtifact{{Name: "Lab.zip", Key: "public/demos/Core/Lab.zip", Size: 1, SHA256: strings.Repeat("a", 64)}}}
 	for _, inv := range []ReleaseInventory{
+		{InventoryToken: "bad-token"},
+		{Truncated: true, InventoryToken: strings.Repeat("a", 64)},
+		{StorageUnavailable: true, InventoryToken: strings.Repeat("a", 64)},
 		{Objects: make([]PublicReleaseObject, 1501)},
 		{Releases: make([]StoredRelease, 501)},
 		{Releases: []StoredRelease{bad}},

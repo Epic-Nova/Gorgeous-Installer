@@ -150,11 +150,26 @@ For a mixed inventory, `--action update` requests one signature for the whole up
 | --- | --- | --- |
 | Registered | **Update release…** | Opens the registration form for this stream with **Upload and register** selected. Choose the new version and files. |
 | Registered | **Register existing files…** | Verifies the local files against objects already in storage and records the version. |
-| S3 only | **Register files…** | Select the matching local files and enter the version. Check the example subtype before registration. |
+| S3 only | **Register from S3…** | Register the existing public file and its matching checksum directly from storage. |
+| S3 only | **Register from local files…** | Select matching local files and enter the version. This appears as **Register files…** when direct registration is unavailable. |
 | S3 only | **Upload and register…** | Replaces the selected destinations before registering a version. |
 | Update service | **Build update…** | Opens the publishing workflow for the catalog used by installed clients. |
 
-Choose **Preview paths** in the registration form and verify all destinations, sizes and checksums. **Upload and register** needs two approvals for one release type. The first authorizes the upload, the second the registration. Use **Make current…** to promote a registered version or **Remove registration…** to retire it while retaining the stored files. Changes to the registry leave the installed clients' update feed unchanged.
+Use **Make current…** to promote a registered version or **Remove registration…** to retire it while retaining the stored files. Changes to the registry leave the installed clients' update feed unchanged.
+
+### Register public files directly from S3
+
+1. In **Manage releases**, load a complete inventory and open **S3 only**. For one file, right-click the row and choose **Register from S3…**. For a batch, choose **Select files**, mark the rows and choose **Register selected**.
+2. Enter the version for this batch. If the selection includes examples, choose their type. Start a separate batch for a different version or example type. **Select visible** respects your filters and keeps earlier selections. Each matching `.sha256` file is included automatically and counts toward the limit of 64 objects.
+3. Review the S3 keys, sizes and SHA-256 digests returned by the API. Approve the complete selection once with your YubiKey. No local files or new uploads are required.
+
+The API rechecks each object before registration. Existing files in the chosen version are retained. The batch cannot replace a conflicting file or change which version is current. To publish different bytes, use a new version and a unique public filename.
+
+The inventory authorization lasts 15 minutes. Refresh the inventory if it expires or a file changes. If a listing is incomplete, storage is unavailable or S3 lacks a full SHA-256 for a file, direct registration cannot proceed. Check the affected objects before retrying.
+
+### Register using local files
+
+Choose **Preview paths** in the registration form and verify all destinations, sizes and checksums. **Upload and register** needs two approvals for one release type. The first authorizes the upload, the second the registration.
 
 When a matching local `release.json` is selected, the browser fills in the local files for the entire selected registration or the public file and its checksum. If any file is missing, choose the files manually. Always review the list before signing, especially when several UE builds belong to one registration.
 

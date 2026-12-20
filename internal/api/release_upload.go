@@ -327,6 +327,15 @@ func postReleaseRequest(ctx context.Context, route string, input, output any) er
 	return postPublisherRequest(ctx, "releases/"+route, input, output, 30*time.Second)
 }
 
+type publisherResponseError struct {
+	route  string
+	status int
+}
+
+func (e *publisherResponseError) Error() string {
+	return fmt.Sprintf("release %s rejected (HTTP %d)", e.route, e.status)
+}
+
 func postPublisherRequest(ctx context.Context, route string, input, output any, timeout time.Duration) error {
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -344,11 +353,11 @@ func postPublisherRequest(ctx context.Context, route string, input, output any, 
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return fmt.Errorf("release %s rejected (HTTP %d)", route, response.StatusCode)
+		return &publisherResponseError{route, response.StatusCode}
 	}
 	limit := int64(2 << 20)
-	if route == "releases/browse" {
-		limit = 4 << 20 // Up to 500 registered files and 1,500 public objects.
+	if route == "releases/browse" || route == "releases/stored-register" {
+		limit = 4 << 20 // Includes existing files retained by a batch registration.
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, limit)).Decode(output); err != nil {
 		return fmt.Errorf("invalid release %s response: %w", route, err)
