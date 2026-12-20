@@ -58,7 +58,7 @@ func revision(ctx context.Context, plugin string) (string, error) {
 			return "", e
 		}
 		var a, z map[string]any
-		if json.Unmarshal(current, &a) != nil || json.Unmarshal([]byte(prev), &z) != nil {
+		if json.Unmarshal(normalizeDescriptorJSON(current), &a) != nil || json.Unmarshal(normalizeDescriptorJSON([]byte(prev)), &z) != nil {
 			return "", fmt.Errorf("invalid plugin descriptor")
 		}
 		delete(a, "VersionName")
@@ -81,7 +81,7 @@ func stamp(path, hash string) error {
 		return err
 	}
 	var obj map[string]any
-	if err = json.Unmarshal(data, &obj); err != nil {
+	if err = json.Unmarshal(normalizeDescriptorJSON(data), &obj); err != nil {
 		return err
 	}
 	name, _ := obj["VersionName"].(string)
@@ -146,45 +146,61 @@ func (b *builder) plugin(ctx context.Context, version, dir, password string) err
 		return err
 	}
 	if rev != b.release.Commit {
-		return fmt.Errorf("plugin revision changed during export")
+		return fmt.Errorf("plugin changed from %s to %s. Restart the full export to keep every engine on the same revision", b.release.Commit, rev)
 	}
 	descriptor := filepath.Join(src, name)
 	if err = stamp(descriptor, rev); err != nil {
 		return err
 	}
-	var platforms []string
-	sdk := ""
-	if contains(b.Platforms, "Windows") {
-		if runtime.GOOS != "windows" {
-			return fmt.Errorf("a Windows host is required for Win64 plugins")
-		}
-		platforms = append(platforms, "Win64")
+	rules, err := ReadPlatformRules(descriptor)
+	if err != nil {
+		return err
 	}
-	if contains(b.Platforms, "Linux") {
-		platforms = append(platforms, "Linux")
-		if sdk, err = b.linuxSDK(ctx, version); err != nil {
+	// Recheck the staged input before starting any local or remote task.
+	var local, remote, names []string
+	for _, p := range b.Platforms {
+		if ok, reason := targetRules(rules, p); !ok {
+			return fmt.Errorf("%s: %s", p, reason)
+		}
+		names = append(names, UnrealPlatform(p))
+		if platformValue(b.RemoteTargets, p, version) != "" {
+			remote = append(remote, p)
+		} else {
+			local = append(local, p)
+		}
+	}
+	// Capture remote input before UAT can create intermediate files in the local copy.
+	archive := filepath.Join(dir, "PluginSource.zip")
+	if len(remote) > 0 {
+		if err = makeArchive(ctx, src, root, archive, ""); err != nil {
 			return err
 		}
 	}
-	args := []string{"BuildPlugin", "-Plugin=" + descriptor, "-Package=" + out, "-TargetPlatforms=" + strings.Join(platforms, "+"), "-Rocket", "-Unattended", "-NoP4", "-UTF8Output"}
-	if runtime.GOOS == "windows" && !contains(platforms, "Win64") {
-		args = append(args, "-NoHostPlatform")
+	if len(local) > 0 {
+		if err = b.localPlugin(ctx, version, src, name, out, dir, local, rules); err != nil {
+			return err
+		}
 	}
-	if err = b.automation(ctx, version, sdk, args...); err != nil {
-		return err
+	for i, p := range remote {
+		result, e := b.remotePlugin(ctx, version, p, root, archive, dir)
+		if e != nil {
+			return e
+		}
+		if e = verifyTarget(result, name, p, rules, true); e != nil {
+			return e
+		}
+		if i == 0 && len(local) == 0 {
+			if e = os.Rename(result, out); e != nil {
+				return e
+			}
+		} else if e = mergeTarget(result, out, p); e != nil {
+			return e
+		}
 	}
 	if err = stamp(filepath.Join(out, name), rev); err != nil {
 		return err
 	}
-	if contains(platforms, "Win64") && !exists(filepath.Join(out, "Binaries", "Win64", "UnrealEditor.modules")) {
-		return fmt.Errorf("missing Win64 editor modules for UE %s", version)
-	}
-	if contains(platforms, "Linux") {
-		if err = b.linuxModules(ctx, src, name, out, dir, sdk, version); err != nil {
-			return err
-		}
-	}
-	tag := strings.Join(platforms, "+")
+	tag := strings.Join(names, "+")
 	file := filepath.Join(b.Output, root+"_UE_"+version+"_"+tag+".zip")
 	if err = makeArchive(ctx, out, root, file, password); err != nil {
 		return err
@@ -195,7 +211,8 @@ func (b *builder) plugin(ctx context.Context, version, dir, password string) err
 // The Windows launcher supplies Linux game targets only. Keep the original
 // .precompiled manifests and .o files that UBT uses. Bundle the same modules
 // as native static libraries for the Linux binary directory.
-func (b *builder) linuxModules(ctx context.Context, src, name, out, dir, sdk, version string) error {
+func (b *builder) linuxModules(ctx context.Context, src, name, out, dir, sdk, version string, rules PlatformRules) error {
+	editor := rules.RequiresEditorBinaries("Linux")
 	bin := filepath.Join(out, "Binaries", "Linux")
 	intermediate := filepath.Join(out, "Intermediate", "Build", "Linux")
 	groups := map[string][]string{}
@@ -231,16 +248,18 @@ func (b *builder) linuxModules(ctx context.Context, src, name, out, dir, sdk, ve
 		if err = os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return err
 		}
-		if err = b.execute(ctx, out, "", tool, append([]string{"rcs", dst}, objects...)...); err != nil {
+		if err = b.execute(ctx, out, nil, tool, append([]string{"rcs", dst}, objects...)...); err != nil {
 			return err
 		}
 		configs[filepath.Dir(key)] = true
 	}
-	if !configs["Development"] || !configs["Shipping"] {
-		return fmt.Errorf("UE %s omitted Linux Development or Shipping objects", version)
+	for _, cfg := range []string{"Development", "Shipping"} {
+		if rules.RequiresGameConfiguration("Linux", cfg) && !configs[cfg] {
+			return fmt.Errorf("UE %s omitted Linux %s objects", version, cfg)
+		}
 	}
 	native := os.Getenv("GORGEOUS_LINUX_ENGINE_ROOT")
-	if runtime.GOOS == "windows" && native != "" {
+	if editor && runtime.GOOS == "windows" && native != "" {
 		toWSL := func(path string) (string, error) {
 			data, e := exec.CommandContext(ctx, "wsl.exe", "--exec", "wslpath", "-u", path).Output()
 			return strings.TrimSpace(string(data)), e
@@ -255,14 +274,14 @@ func (b *builder) linuxModules(ctx context.Context, src, name, out, dir, sdk, ve
 			return e
 		}
 		script := strings.TrimRight(native, "/") + "/UE_" + version + "/Engine/Build/BatchFiles/RunUAT.sh"
-		if e = b.execute(ctx, dir, "", "wsl.exe", "--exec", "bash", script, "BuildPlugin", "-Plugin="+plugin, "-Package="+pkgPath, "-NoTargetPlatforms", "-unattended", "-NoP4"); e != nil {
+		if e = b.execute(ctx, dir, nil, "wsl.exe", "--exec", "bash", script, "BuildPlugin", "-Plugin="+plugin, "-Package="+pkgPath, "-NoTargetPlatforms", "-unattended", "-NoP4"); e != nil {
 			return e
 		}
 		if e = os.CopyFS(bin, os.DirFS(filepath.Join(pkg, "Binaries", "Linux"))); e != nil {
 			return e
 		}
 	}
-	if runtime.GOOS != "windows" || native != "" {
+	if editor && (runtime.GOOS != "windows" || native != "") {
 		modules, _ := filepath.Glob(filepath.Join(bin, "*.so"))
 		if !exists(filepath.Join(bin, "UnrealEditor.modules")) || len(modules) == 0 {
 			return fmt.Errorf("missing Linux editor .so modules")

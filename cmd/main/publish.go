@@ -62,8 +62,37 @@ func runPublish(args []string, ready func() bool) int {
 	}
 	f := flag.NewFlagSet("publish", flag.ContinueOnError)
 	file := f.String("config", publishing.Discover(), "GorgeousPublish.json path")
-	build := f.Bool("build", false, "run the displayed local build (trusted profiles only)")
-	platforms := f.String("platforms", "", "Windows,Linux or a single platform")
+	build := f.Bool("build", false, "run the selected jobs, sending plugin source to configured SSH hosts (trusted profiles only)")
+	platforms := f.String("platforms", "", "comma-separated targets from --list-platforms (Win64 is an alias for Windows)")
+	list := f.Bool("list-platforms", false, "inspect plugin constraints, local SDKs and remote destinations without starting a build")
+	var overrides []func(*publishing.Config)
+	bind := func(option, help string, field func(*publishing.Config) *map[string]string) {
+		f.Func(option, help, func(spec string) error {
+			key, value, ok := strings.Cut(spec, "=")
+			if !ok || key == "" {
+				return fmt.Errorf("use platform=value or platform@5.x=value")
+			}
+			platform, version, hasVersion := strings.Cut(key, "@")
+			key = publishing.CanonicalPlatform(platform)
+			if key == "" {
+				return fmt.Errorf("invalid platform %q", platform)
+			}
+			if hasVersion {
+				key += "@" + version
+			}
+			overrides = append(overrides, func(c *publishing.Config) {
+				m := field(c)
+				if *m == nil {
+					*m = map[string]string{}
+				}
+				(*m)[key] = value
+			})
+			return nil
+		})
+	}
+	bind("sdk", "override local SDK (Android=path)", func(c *publishing.Config) *map[string]string { return &c.SDKPaths })
+	bind("remote", "send plugin source on build to an SSH host (Mac=build-mac)", func(c *publishing.Config) *map[string]string { return &c.RemoteTargets })
+	bind("remote-root", "remote engine parent (Mac=/Users/Shared/Epic Games)", func(c *publishing.Config) *map[string]string { return &c.RemoteEngineRoots })
 	first := f.String("first", "", "first UE version, e.g. 5.0")
 	last := f.String("last", "", "last UE version, inclusive")
 	skip := f.Bool("skip-plugin", false, "only build demos and examples")
@@ -77,13 +106,16 @@ func runPublish(args []string, ready func() bool) int {
 		return 2
 	}
 	fail := func(err error) int { fmt.Fprintln(os.Stderr, err); return 1 }
-	if f.NArg() != 0 || *file == "" || *only && (*skip || *item != "") {
+	if f.NArg() != 0 || *file == "" || *only && (*skip || *item != "") || *list && (*build || *stdin || *skip || *item != "") {
 		f.Usage()
 		return 2
 	}
 	c, err := publishing.Load(*file)
 	if err != nil {
 		return fail(err)
+	}
+	for _, apply := range overrides {
+		apply(&c)
 	}
 	if *platforms != "" {
 		c.Platforms = strings.Split(*platforms, ",")
@@ -108,6 +140,31 @@ func runPublish(args []string, ready func() bool) int {
 		for i, it := range c.Items {
 			c.Items[i].Disabled = !strings.EqualFold(it.Name, *item)
 		}
+	}
+	if *list {
+		c.SkipPlugin = false
+		options, e := publishing.DiscoverPlatforms(*file, c)
+		if e != nil {
+			return fail(e)
+		}
+		for _, opt := range options {
+			status := "available"
+			if !opt.Allowed {
+				status = "denied"
+			} else {
+				for _, ch := range opt.Checks {
+					if !ch.Ready {
+						status = "setup required"
+						break
+					}
+				}
+			}
+			fmt.Printf("%s · %s %s\n", opt.Name, status, opt.Reason)
+			for _, ch := range opt.Checks {
+				fmt.Printf("  UE %s · %s\n", ch.Version, ch.Detail)
+			}
+		}
+		return 0
 	}
 	if *stdin && (c.SkipPlugin || !*build) {
 		return fail(errors.New("--password-stdin requires a plugin build"))

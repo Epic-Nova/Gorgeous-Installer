@@ -39,11 +39,11 @@ func (w *progressWriter) Write(b []byte) (int, error) {
 	}
 	return len(b), nil
 }
-func (b *builder) execute(ctx context.Context, dir, sdk, program string, args ...string) error {
+func (b *builder) execute(ctx context.Context, dir string, env []string, program string, args ...string) error {
 	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Dir = dir
-	if sdk != "" {
-		cmd.Env = append(os.Environ(), "LINUX_MULTIARCH_ROOT="+sdk+string(filepath.Separator))
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
 	}
 	w := &progressWriter{b.log}
 	cmd.Stdout = w
@@ -82,10 +82,10 @@ func (b *builder) linuxSDK(ctx context.Context, v string) (string, error) {
 	b.sdk[v] = filepath.Clean(path)
 	return b.sdk[v], nil
 }
-func (b *builder) automation(ctx context.Context, v, sdk string, args ...string) error {
+func (b *builder) automation(ctx context.Context, v string, env []string, args ...string) error {
 	runner := uat(engineDir(b.Config, v))
 	if runtime.GOOS != "windows" {
-		return b.execute(ctx, b.root, sdk, "bash", append([]string{runner}, args...)...)
+		return b.execute(ctx, b.root, env, "bash", append([]string{runner}, args...)...)
 	}
 	// A batch launcher is run by cmd.exe. Do not let profile fields introduce shell operators.
 	for _, arg := range append([]string{runner}, args...) {
@@ -93,7 +93,7 @@ func (b *builder) automation(ctx context.Context, v, sdk string, args ...string)
 			return fmt.Errorf("unsupported shell metacharacter in UAT path or argument %q", arg)
 		}
 	}
-	return b.execute(ctx, b.root, sdk, runner, args...)
+	return b.execute(ctx, b.root, env, runner, args...)
 }
 func copyFile(src, dst string) error {
 	f, e := os.Open(src)
@@ -123,15 +123,13 @@ func (b *builder) item(ctx context.Context, j task, dir string) error {
 	it := j.item
 	dest := filepath.Join(b.Output, map[string]string{"demo": "Demos", "example": "Examples"}[it.Kind])
 	if strings.EqualFold(filepath.Ext(it.Path), ".uproject") {
-		target, ext, sdk := "Win64", ".zip", ""
+		target, ext := UnrealPlatform(j.platform), ".zip"
 		if j.platform == "Linux" {
-			var err error
-			target = "Linux"
 			ext = ".tar.gz"
-			sdk, err = b.linuxSDK(ctx, j.version)
-			if err != nil {
-				return err
-			}
+		}
+		env, err := b.localEnvironment(ctx, j.version, []string{j.platform})
+		if err != nil {
+			return err
 		}
 		// Isolate generated intermediates and caches on the selected scratch drive.
 		projectRoot := filepath.Dir(it.Path)
@@ -143,7 +141,7 @@ func (b *builder) item(ctx context.Context, j task, dir string) error {
 			return err
 		}
 		file := filepath.Join(work, filepath.Base(it.Path))
-		if err := b.automation(ctx, j.version, sdk, "BuildCookRun", "-project="+file, "-noP4", "-utf8output", "-unattended", "-platform="+target, "-clientconfig=Shipping", "-build", "-cook", "-stage", "-pak", "-iostore", "-compressed", "-archive", "-archivedirectory="+dir, "-nodebuginfo", "-nocompileuat", "-ubtargs=-WaitMutex"); err != nil {
+		if err := b.automation(ctx, j.version, env, "BuildCookRun", "-project="+file, "-noP4", "-utf8output", "-unattended", "-platform="+target, "-clientconfig=Shipping", "-build", "-cook", "-stage", "-pak", "-iostore", "-compressed", "-archive", "-archivedirectory="+dir, "-nodebuginfo", "-nocompileuat", "-ubtargs=-WaitMutex"); err != nil {
 			return err
 		}
 		src := filepath.Join(dir, j.platform)
@@ -183,7 +181,7 @@ func (b *builder) item(ctx context.Context, j task, dir string) error {
 	for _, arg := range it.Args {
 		args = append(args, sub.Replace(arg))
 	}
-	if err := b.execute(ctx, filepath.Dir(it.Path), "", prog, args...); err != nil {
+	if err := b.execute(ctx, filepath.Dir(it.Path), nil, prog, args...); err != nil {
 		return err
 	}
 	count := 0
@@ -212,8 +210,11 @@ func (b *builder) item(ctx context.Context, j task, dir string) error {
 	return err
 }
 
-// Run executes only an explicitly requested local build. Build profiles are trusted code.
+// Run executes the reviewed build, including any explicitly selected SSH jobs.
 func Run(ctx context.Context, path string, c Config, password string, log func(string)) error {
+	if !c.SkipPlugin && strings.TrimSpace(password) == "" {
+		return fmt.Errorf("a nonempty plugin archive password is required")
+	}
 	if _, err := Plan(path, c); err != nil {
 		return err
 	}
@@ -223,9 +224,6 @@ func Run(ctx context.Context, path string, c Config, password string, log func(s
 	}
 	if log == nil {
 		log = func(string) {}
-	}
-	if !c.SkipPlugin && strings.TrimSpace(password) == "" {
-		return fmt.Errorf("a nonempty plugin archive password is required")
 	}
 	if c.Scratch == "" {
 		c.Scratch = os.TempDir()

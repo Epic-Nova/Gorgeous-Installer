@@ -66,8 +66,12 @@ Connect the configured publisher YubiKey and enable developer mode for the activ
 | Flag | Effect |
 | :--- | :--- |
 | `--config <path>` | Select a JSON profile |
-| `--build` | Run the selected local jobs |
-| `--platforms Windows,Linux` | Override the target selection |
+| `--build` | Run selected jobs. For remote plugin targets this sends the source and content to each configured SSH host. |
+| `--list-platforms` | Show plugin restrictions and per-engine SDK or remote build settings without running jobs |
+| `--platforms Windows,Linux` | Override the selection with a comma-separated target list. Win64 and Windows refer to the same target. |
+| `--sdk Android=D:/Android/Sdk` | Override a local SDK path for this run |
+| `--remote Mac=build-mac` | Select a trusted SSH host for this plugin platform |
+| `--remote-root "Mac=/Users/Shared/Epic Games"` | Select the remote engine parent. Use `Mac@5.4` for one engine with any of the three target overrides. |
 | `--first <5.x>`, `--last <5.x>` | Override the inclusive plugin engine range |
 | `--skip-plugin` | Build only demos and examples |
 | `--plugin-only` | Build only the plugin archives |

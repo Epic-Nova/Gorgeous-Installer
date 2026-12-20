@@ -88,6 +88,8 @@ Published installers use compressed embedded assets and UPX. The Publisher selec
 
 Connect your publisher YubiKey and enable developer mode for this installation. Use **Publisher → Prepare Plugin for Publishing** or `gorgeous-installer publish` to check and build a plugin, playable demos and example packs from one JSON profile. To review the output and authorize delivery, use the Publisher workflow or `gorgeous-installer deliver`. The [release guide](Documentation/Publishing.md) includes a complete example profile.
 
+Use `gorgeous-installer publish --list-platforms` to see which plugin targets the descriptor permits and which SDKs the selected engines can find. You can also configure a trusted macOS or Linux build host in each platform's settings. Review the [remote build requirements](Documentation/Publishing.md#remote-plugin-builds) before sending plugin source over SSH.
+
 ## 🧭 How it works
 
 ```text

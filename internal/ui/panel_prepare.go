@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image/color"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,11 +36,13 @@ type preparePanel struct {
 	win                                                                     fyne.Window
 	profile, name, slug, plugin, engines, output, first, last, sdk, scratch *widget.Entry
 	password, confirm                                                       *widget.Entry
-	platforms                                                               *widget.CheckGroup
+	platforms                                                               preparePlatforms
+	applying                                                                bool
+	review                                                                  []string
 	export                                                                  *widget.Check
 	credentials, pluginRow, jobs                                            *fyne.Container
 	items                                                                   []publishing.Item
-	status                                                                  *canvas.Text
+	status, transport                                                       *canvas.Text
 	log                                                                     *widget.Label
 	scroll                                                                  *container.Scroll
 	check, build, stop                                                      *widget.Button
@@ -102,12 +105,6 @@ func releasePath(win fyne.Window, entry *widget.Entry, extensions ...string) fyn
 	return container.NewBorder(nil, nil, nil, browse, entry)
 }
 
-func releasePlatforms() *widget.CheckGroup {
-	group := widget.NewCheckGroup([]string{"Windows", "Linux"}, nil)
-	group.Horizontal = true
-	return group
-}
-
 func (p *preparePanel) view() fyne.CanvasObject {
 	p.profile = releaseEntry("GorgeousPublish.json", "Profile path")
 	p.name = releaseEntry("", "Release name")
@@ -119,7 +116,6 @@ func (p *preparePanel) view() fyne.CanvasObject {
 	p.last = releaseEntry("", "5.9")
 	p.sdk = releaseEntry("", "Optional Linux SDK script")
 	p.scratch = releaseEntry("", "Optional build directory")
-	p.platforms = releasePlatforms()
 	p.export = widget.NewCheck("Export encrypted plugin ZIPs", nil)
 	p.password, p.confirm = widget.NewPasswordEntry(), widget.NewPasswordEntry()
 	p.password.SetPlaceHolder("Password")
@@ -130,7 +126,8 @@ func (p *preparePanel) view() fyne.CanvasObject {
 	load := widget.NewButtonWithIcon("Load", theme.FolderOpenIcon(), func() { p.load(p.profile.Text) })
 	save := widget.NewButtonWithIcon("Save", theme.DocumentSaveIcon(), p.save)
 	profileRow := container.NewBorder(nil, nil, newGTValueLabel("Profile"), container.NewHBox(load, save), releasePath(p.win, p.profile, ".json"))
-	header := container.NewVBox(container.NewHBox(releaseTitle("Prepare Plugin for Publishing"), layout.NewSpacer(), newGTLabel("Local build")), profileRow)
+	p.transport = newGTLabel("Local build")
+	header := container.NewVBox(container.NewHBox(releaseTitle("Prepare Plugin for Publishing"), layout.NewSpacer(), p.transport), profileRow)
 
 	versionRange := container.NewGridWithColumns(2,
 		container.NewBorder(nil, nil, newGTLabel("From"), nil, p.first),
@@ -140,7 +137,6 @@ func (p *preparePanel) view() fyne.CanvasObject {
 		newGTLabel("Name"), container.NewGridWithColumns(2, p.name, container.NewBorder(nil, nil, newGTLabel("Slug"), nil, p.slug)),
 		newGTLabel("Engine root"), releasePath(p.win, p.engines),
 		newGTLabel("Unreal"), versionRange,
-		newGTLabel("Platforms"), p.platforms,
 		newGTLabel("Output"), releasePath(p.win, p.output),
 		newGTLabel("Plugin"), container.NewVBox(p.export, p.pluginRow))
 	addDemo := widget.NewButtonWithIcon("Demo", theme.ContentAddIcon(), func() { p.edit(-1, "demo") })
@@ -149,6 +145,7 @@ func (p *preparePanel) view() fyne.CanvasObject {
 	advanced := widget.NewAccordion(widget.NewAccordionItem("Build directories and Linux SDK", container.New(layout.NewFormLayout(),
 		newGTLabel("Scratch"), releasePath(p.win, p.scratch), newGTLabel("SDK script"), releasePath(p.win, p.sdk, ".ps1", ".sh"))))
 	inputs := container.NewVScroll(container.NewVBox(releaseSection("Build targets", source),
+		p.platformView(),
 		releaseSection("Demos and examples", container.NewVBox(p.jobs, add)), advanced))
 
 	p.status = newGTValueLabel("")
@@ -174,13 +171,24 @@ func (p *preparePanel) view() fyne.CanvasObject {
 	right := releaseSection("Build plan", container.NewBorder(container.NewPadded(p.status), actions, nil, nil, newGTRoundedSurface(gtBg0, 8, p.scroll)))
 	columns := container.NewHSplit(inputs, right)
 	columns.Offset = .56
-	for _, e := range []*widget.Entry{p.profile, p.name, p.slug, p.plugin, p.engines, p.output, p.first, p.last, p.sdk, p.scratch} {
+	for _, e := range []*widget.Entry{p.name, p.slug, p.output} {
 		e.OnChanged = func(string) { p.changed() }
+	}
+	for _, e := range []*widget.Entry{p.profile, p.plugin, p.engines, p.first, p.last, p.sdk, p.scratch} {
+		e.OnChanged = func(string) {
+			if p.applying {
+				return
+			}
+			if e == p.first {
+				p.renderJobs()
+			}
+			p.changed()
+			p.schedulePlatforms()
+		}
+		e.OnSubmitted = func(string) { p.rescanPlatforms() }
 	}
 	p.password.OnChanged = func(string) { p.refreshBuild() }
 	p.confirm.OnChanged = p.password.OnChanged
-	p.platforms.OnChanged = func([]string) { p.changed() }
-	p.first.OnChanged = func(string) { p.renderJobs(); p.changed() }
 	p.export.OnChanged = func(b bool) {
 		if b {
 			p.pluginRow.Show()
@@ -190,7 +198,9 @@ func (p *preparePanel) view() fyne.CanvasObject {
 			p.credentials.Hide()
 			p.clearPassword()
 		}
-		p.changed()
+		if !p.applying {
+			p.rescanPlatforms()
+		}
 	}
 	p.apply(publishing.Default())
 	if path := os.Getenv("GORGEOUS_PUBLISH_PROFILE"); strings.EqualFold(filepath.Ext(path), ".json") {
@@ -206,13 +216,15 @@ func (p *preparePanel) view() fyne.CanvasObject {
 func (p *preparePanel) config() publishing.Config {
 	return publishing.Config{
 		Name: p.name.Text, Slug: p.slug.Text, Plugin: p.plugin.Text, EngineRoot: p.engines.Text,
-		First: p.first.Text, Last: p.last.Text, Platforms: slices.Clone(p.platforms.Selected),
+		First: p.first.Text, Last: p.last.Text, Platforms: slices.Clone(p.platforms.selected),
+		SDKPaths: maps.Clone(p.platforms.sdk), RemoteTargets: maps.Clone(p.platforms.hosts), RemoteEngineRoots: maps.Clone(p.platforms.roots),
 		Output: p.output.Text, SDKScript: p.sdk.Text, Scratch: p.scratch.Text,
 		SkipPlugin: !p.export.Checked, Items: slices.Clone(p.items),
 	}
 }
 
 func (p *preparePanel) apply(c publishing.Config) {
+	p.applying = true
 	p.clearPassword()
 	p.name.SetText(c.Name)
 	p.slug.SetText(c.Slug)
@@ -224,13 +236,16 @@ func (p *preparePanel) apply(c publishing.Config) {
 	p.sdk.SetText(c.SDKScript)
 	p.scratch.SetText(c.Scratch)
 	p.export.SetChecked(!c.SkipPlugin)
-	p.platforms.SetSelected(slices.Clone(c.Platforms))
+	p.platforms.selected = platformNames(c.Platforms)
+	p.platforms.platformSettings = platformSettings{maps.Clone(c.SDKPaths), maps.Clone(c.RemoteTargets), maps.Clone(c.RemoteEngineRoots)}
 	p.items = slices.Clone(c.Items)
 	p.renderJobs()
-	p.changed()
+	p.applying = false
+	p.rescanPlatforms()
 }
 
 func (p *preparePanel) load(file string) {
+	p.platforms.stopScan()
 	c, err := publishing.Load(file)
 	if err != nil {
 		p.changed()
@@ -283,52 +298,96 @@ func (p *preparePanel) message(text string, accent color.Color) {
 	setCanvasText(p.status, text)
 }
 
-func (p *preparePanel) clearPassword() { p.password.SetText(""); p.confirm.SetText("") }
+func (p *preparePanel) clearPassword() {
+	p.platforms.stopScan()
+	p.reviewed, p.review = false, nil
+	p.password.SetText("")
+	p.confirm.SetText("")
+	p.refreshBuild()
+}
 
 func (p *preparePanel) changed() {
+	if p.applying {
+		return
+	}
 	p.reviewed = false
+	p.review = nil
 	p.refreshBuild()
 	if p.busy {
 		return
 	}
 	p.message("Review required", gtTextSecondary)
+	p.setBuildTransport()
 	p.check.Importance = widget.HighImportance
 	p.check.Refresh()
 	p.showMatrix()
 	p.log.Wrapping = fyne.TextWrapWord
-	p.log.SetText("Preflight checks files and lists the scripts to run. Review them before building. Paths are relative to the JSON profile.")
+	p.log.SetText(p.platformSummary())
 }
 
 func (p *preparePanel) showMatrix() {
 	rows := []fyne.CanvasObject{}
+	// Keep the familiar side-by-side plan for desktop profiles. Switch to
+	// wrapping target lists before extra columns squeeze out the job names.
+	selected := p.platforms.selected
+	compact := len(selected) > 0 && len(selected) <= 2
+	for _, name := range selected {
+		if len(name) > 10 {
+			compact = false
+		}
+	}
 	add := func(title, method string, enabled bool, targets []string) {
 		label := widget.NewLabel(title)
 		label.Truncation = fyne.TextTruncateEllipsis
 		label.TextStyle = fyne.TextStyle{Bold: true}
-		if !enabled {
+		var active []string
+		targets = platformNames(targets)
+		for _, name := range selected {
+			if len(targets) == 0 || slices.Contains(targets, name) {
+				active = append(active, name)
+			}
+		}
+		if !enabled || len(active) == 0 {
 			label.Importance = widget.LowImportance
 		}
-		platforms := container.NewHBox()
-		for _, name := range p.platforms.Options {
-			cell := newGTLabel(name)
-			if method != "" {
-				cell.Text = "–"
-				if enabled && slices.Contains(p.platforms.Selected, name) && (len(targets) == 0 || slices.Contains(targets, name)) {
-					cell.Text = method
-					cell.Color = releaseAccent
-					cell.TextStyle = fyne.TextStyle{Bold: true}
+		var row fyne.CanvasObject
+		if compact {
+			columns := container.NewHBox()
+			for _, name := range selected {
+				cell := newGTLabel(name)
+				if method != "" {
+					cell.Text = "–"
+					if enabled && slices.Contains(active, name) {
+						cell.Text, cell.Color = method, releaseAccent
+						cell.TextStyle = fyne.TextStyle{Bold: true}
+					}
+				}
+				columns.Add(container.NewGridWrap(fyne.NewSize(78, 34), container.NewCenter(cell)))
+			}
+			row = container.NewBorder(nil, nil, nil, columns, label)
+		} else {
+			detail := releaseText(strings.Join(active, "  ·  "))
+			format := newGTValueLabel(method)
+			format.Color = releaseAccent
+			if !enabled || len(active) == 0 {
+				format.Color = gtTextSecondary
+				detail.SetText("No matching platforms")
+				if !enabled {
+					detail.SetText("Disabled")
 				}
 			}
-			platforms.Add(container.NewGridWrap(fyne.NewSize(72, 34), container.NewCenter(cell)))
+			detail.Importance = widget.LowImportance
+			row = container.NewVBox(container.NewBorder(nil, nil, nil, container.NewPadded(format), label), detail)
 		}
-		row := container.NewBorder(nil, nil, nil, platforms, label)
 		if len(rows)%2 == 0 {
 			rows = append(rows, newGTRoundedSurface(gtBg1, 6, row))
 		} else {
 			rows = append(rows, row)
 		}
 	}
-	add("Target", "", true, nil)
+	if compact {
+		add("Target", "", true, nil)
+	}
 	if p.export.Checked {
 		add("Plugin  ·  "+p.first.Text+" – "+p.last.Text, "ZIP", true, nil)
 	}
@@ -361,16 +420,36 @@ func (p *preparePanel) refreshBuild() {
 		}
 		return
 	}
-	p.message("Ready for local build", accentSuccess)
+	if len(p.remoteHosts()) != 0 {
+		p.message("Confirm SSH hosts before building", accentUpdate)
+	} else {
+		p.message("Ready for local build", accentSuccess)
+	}
 	p.build.Enable()
+}
+
+func (p *preparePanel) setBuildTransport() {
+	if len(p.remoteHosts()) != 0 {
+		p.transport.Color = accentUpdate
+		setCanvasText(p.transport, "SSH build")
+		p.build.SetText("Build with SSH")
+	} else {
+		p.transport.Color = gtTextSecondary
+		setCanvasText(p.transport, "Local build")
+		p.build.SetText("Build locally")
+	}
 }
 
 func (p *preparePanel) preflight() {
 	if p.busy {
 		return
 	}
+	p.rescanPlatforms()
 	lines, err := publishing.Plan(p.profile.Text, p.config())
 	p.reviewed = err == nil
+	if p.reviewed {
+		p.review = slices.Clone(lines)
+	}
 	p.matrix.Hide()
 	p.log.Wrapping = fyne.TextWrapWord
 	if p.reviewed {
@@ -391,12 +470,42 @@ func (p *preparePanel) run() {
 	if p.build.Disabled() {
 		return
 	}
+	if hosts := p.remoteHosts(); len(hosts) > 0 {
+		// Approval only covers the exact reviewed plan, while still unlocked.
+		approval := slices.Clone(p.review)
+		confirm := dialog.NewCustomConfirm("Send plugin source over SSH?", "Send and build", "Cancel", publisherSurface(container.NewBorder(
+			releaseText("The build sends the plugin source and content to these SSH hosts. Continue only if you trust each destination."),
+			nil, nil, nil, newGTRoundedSurface(gtBg1, 8, container.NewVScroll(releaseText(strings.Join(hosts, "\n")))),
+		)), func(ok bool) {
+			if ok && p.reviewed && slices.Equal(approval, p.review) && slices.Equal(hosts, p.remoteHosts()) {
+				p.runReviewed()
+			}
+		}, p.win)
+		size := p.win.Canvas().Size()
+		confirm.Resize(fyne.NewSize(min(560, size.Width-32), min(340, size.Height-32)))
+		confirm.Show()
+		return
+	}
+	p.runReviewed()
+}
+
+func (p *preparePanel) runReviewed() {
+	p.refreshBuild()
+	if p.build.Disabled() {
+		return
+	}
 	if !publisheraccess.Ready() {
 		p.clearPassword()
 		p.message("Publisher access required", accentError)
 		return
 	}
 	path, c := p.profile.Text, p.config()
+	if plan, err := publishing.Plan(path, c); err != nil || !slices.Equal(plan, p.review) {
+		p.rescanPlatforms()
+		p.message("Build targets changed", accentUpdate)
+		p.log.SetText("Run preflight again to review the current build targets.")
+		return
+	}
 	password := ""
 	if !c.SkipPlugin {
 		password = p.password.Text
@@ -453,6 +562,7 @@ func (p *preparePanel) run() {
 			p.progress.Stop()
 			p.progress.Hide()
 			p.stop.Hide()
+			p.setBuildTransport()
 			p.check.Show()
 			p.check.Enable()
 			p.build.Show()
@@ -517,15 +627,14 @@ func (p *preparePanel) edit(index int, kind string) {
 	category.SetSelected(kind)
 	path := releaseEntry(it.Path, ".uproject, .ps1 or .sh")
 	engine := releaseEntry(it.Engine, "Defaults to "+p.first.Text)
-	targets := releasePlatforms()
-	targets.SetSelected(slices.Clone(it.Platforms))
+	targets, selection := p.jobPlatformView(path, it.Platforms)
 	args := widget.NewMultiLineEntry()
 	args.SetMinRowsVisible(3)
 	args.SetPlaceHolder("One argument per line. Spaces are preserved.")
 	args.SetText(strings.Join(it.Args, "\n"))
 	help := widget.NewLabel("Use {platform}, {output}, {engine}, {version} and {root}.")
 	help.Wrapping = fyne.TextWrapWord
-	all := newGTLabel("Leave both clear to follow the build targets.")
+	all := releaseText("Leave all clear to follow the build targets. Direct Unreal projects support Windows and Linux.")
 	fields := []*widget.FormItem{
 		widget.NewFormItem("Type", category),
 		widget.NewFormItem("Name", name),
@@ -539,7 +648,7 @@ func (p *preparePanel) edit(index int, kind string) {
 			return
 		}
 		it.Name, it.Kind, it.Path, it.Engine = name.Text, category.Selected, path.Text, engine.Text
-		it.Platforms = slices.Clone(targets.Selected)
+		it.Platforms = slices.Clone(*selection)
 		it.Args = nil
 		if args.Text != "" {
 			it.Args = strings.Split(strings.ReplaceAll(args.Text, "\r\n", "\n"), "\n")

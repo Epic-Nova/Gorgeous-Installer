@@ -45,7 +45,34 @@ This example builds the plugin for every minor version from UE 5.4 through 5.9, 
 - Use a `.uproject` for Unreal's Shipping build or a `.ps1` or `.sh` for a custom recipe. In arguments, `{platform}` is the current target name, `{output}` is that job's staging directory, `{engine}` is the engine directory, `{version}` is its minor version, and `{root}` is the profile directory.
 - Have each recipe emit its `.zip`, `.tar.gz` and `.exe` products in `{output}`. The Installer collects those files into `Exports/Demos` or `Exports/Examples` and generates a SHA-256 sidecar for each. Use unique delivery filenames with letters, digits, dots, underscores, plus signs or hyphens.
 
-## Preview and build locally
+## Choose plugin platforms
+
+The profile's `platforms` array supplies the initial selection. Selecting a plugin reads its `.uplugin` and the selected Unreal installations. Use **Rescan** after installing an engine component. Open the gear beside a platform to review each engine version and set an override. A blocked profile selection stays visible until you remove it or correct the descriptor.
+
+- The Installer checks `SupportedTargetPlatforms`, `HasExplicitPlatforms`, platform allow and deny lists and their legacy spellings. Runtime modules can target different platforms. The plan names the excluded modules when only part of the plugin can build. An editor helper cannot make a blocked game target available.
+- A selected platform must pass the checks for every engine in the range. Narrow the version range for a single-engine test. A preset with Windows and Linux checked will stop if one engine lacks its Linux component.
+- Preflight reads engine receipts, SDK metadata and local tool locations. It never runs an SDK script or connects to a remote host. The Windows Linux SDK resolver can acquire the toolchain when the actual build starts. Unreal performs the final compiler, architecture and module checks.
+- Standalone UAT packaging does not include external platform extension directories. Use a project-specific recipe when the selected platform requires one. Direct `.uproject` jobs support Windows and Linux. For other demo targets, use a custom script with an explicit platform list.
+
+The following optional profile fields illustrate an Android SDK and a Mac build host. Settings such as `Mac@5.4` take precedence over `Mac`. SDK paths can be relative to the profile. Remote engine roots are absolute paths on the build host.
+
+```json
+{
+  "sdkPaths": { "Android": "D:/Android/Sdk" },
+  "remoteTargets": { "Mac": "build-mac", "Mac@5.4": "ue@legacy-mac:2222" },
+  "remoteEngineRoots": { "Mac": "/Users/Shared/Epic Games" }
+}
+```
+
+### Remote plugin builds
+
+Use an OpenSSH alias or `user@host` with an optional port. A Mac configured in the project's iOS settings is a suggestion. Enter the destination explicitly to use it. Windows targets build on Windows. The publisher uses a Mac for Apple targets and supports remote Linux builds on Linux hosts. Remote settings apply to plugin jobs only.
+
+The workstation needs OpenSSH, a trusted host key and working noninteractive authentication. The remote host needs Bash, Python 3, the matching `UE_5.x` installation and its SDKs. The default engine parent is `/Users/Shared/Epic Games` on macOS and `~/UnrealEngine` on Linux. A locally valid SSH destination still needs a successful build to verify the remote environment.
+
+**Build with SSH** asks you to review the destinations. In the CLI, `--build` authorizes the reviewed hosts. The Installer sends a snapshot of the plugin directory, including source and content, over SSH. Review that directory for private files before building. The remote job runs Unreal's `BuildPlugin` in a temporary directory. The workstation combines the platform products and encrypts the final ZIP. The archive password stays on the workstation. Delivery to S3 is a separate action.
+
+## Preview and build
 
 Run these commands from a terminal with a console-capable Installer, or run the same subcommands through `go run ./cmd/main` in the Installer checkout.
 

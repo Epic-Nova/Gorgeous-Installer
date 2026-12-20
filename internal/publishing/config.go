@@ -1,4 +1,5 @@
-// Package publishing prepares local release artifacts. Nothing here uploads a release.
+// Package publishing prepares release artifacts using local or configured SSH
+// build hosts. Release registration and delivery to S3 are separate operations.
 package publishing
 
 import (
@@ -13,18 +14,21 @@ import (
 )
 
 type Config struct {
-	Slug       string   `json:"slug,omitempty"`
-	Name       string   `json:"name"`
-	Plugin     string   `json:"plugin"`
-	EngineRoot string   `json:"engineRoot"`
-	Output     string   `json:"output"`
-	First      string   `json:"first"`
-	Last       string   `json:"last"`
-	SDKScript  string   `json:"sdkScript,omitempty"`
-	Scratch    string   `json:"scratch,omitempty"`
-	Platforms  []string `json:"platforms"`
-	SkipPlugin bool     `json:"skipPlugin,omitempty"`
-	Items      []Item   `json:"items"`
+	Slug              string            `json:"slug,omitempty"`
+	Name              string            `json:"name"`
+	Plugin            string            `json:"plugin"`
+	EngineRoot        string            `json:"engineRoot"`
+	Output            string            `json:"output"`
+	First             string            `json:"first"`
+	Last              string            `json:"last"`
+	SDKScript         string            `json:"sdkScript,omitempty"`
+	Scratch           string            `json:"scratch,omitempty"`
+	Platforms         []string          `json:"platforms"`
+	SDKPaths          map[string]string `json:"sdkPaths,omitempty"`
+	RemoteTargets     map[string]string `json:"remoteTargets,omitempty"`
+	RemoteEngineRoots map[string]string `json:"remoteEngineRoots,omitempty"`
+	SkipPlugin        bool              `json:"skipPlugin,omitempty"`
+	Items             []Item            `json:"items"`
 }
 
 type Item struct {
@@ -104,15 +108,18 @@ func minor(s string) (int, error) {
 	}
 	return n, nil
 }
-func platforms(p []string) error {
+func normalizePlatforms(p []string) ([]string, error) {
+	out := make([]string, 0, len(p))
 	seen := map[string]bool{}
 	for _, v := range p {
-		if (v != "Windows" && v != "Linux") || seen[v] {
-			return fmt.Errorf("invalid or duplicate platform %q", v)
+		name := CanonicalPlatform(strings.TrimSpace(v))
+		if name == "" || seen[strings.ToLower(name)] {
+			return nil, fmt.Errorf("invalid or duplicate platform %q", v)
 		}
-		seen[v] = true
+		seen[strings.ToLower(name)] = true
+		out = append(out, name)
 	}
-	return nil
+	return out, nil
 }
 func contains(p []string, v string) bool {
 	for _, x := range p {
@@ -151,7 +158,7 @@ func resolve(path string, c Config) (Config, string, []task, error) {
 	if !validName(c.Name) || c.Output == "" || len(c.Platforms) == 0 || (c.Slug != "" && !validName(c.Slug)) {
 		return bad(fmt.Errorf("a valid release name, output directory and platform are required"))
 	}
-	if err = platforms(c.Platforms); err != nil {
+	if c.Platforms, err = normalizePlatforms(c.Platforms); err != nil {
 		return bad(err)
 	}
 	lo, err := minor(c.First)
@@ -165,14 +172,14 @@ func resolve(path string, c Config) (Config, string, []task, error) {
 	if lo > hi {
 		return bad(fmt.Errorf("first engine version must not exceed the last"))
 	}
-	c.Plugin = abs(base, c.Plugin)
+	c, err = resolvePlatformPaths(base, c)
+	if err != nil {
+		return bad(err)
+	}
 	c.Output = abs(base, c.Output)
-	c.EngineRoot = abs(base, c.EngineRoot)
-	c.SDKScript = abs(base, c.SDKScript)
-	c.Scratch = abs(base, c.Scratch)
 	var jobs []task
 	if !c.SkipPlugin {
-		if !strings.EqualFold(filepath.Ext(c.Plugin), ".uplugin") || c.EngineRoot == "" {
+		if !strings.EqualFold(filepath.Ext(c.Plugin), ".uplugin") {
 			return bad(fmt.Errorf("select a .uplugin and the parent folder of UE_5.x"))
 		}
 		for n := lo; n <= hi; n++ {
@@ -184,7 +191,7 @@ func resolve(path string, c Config) (Config, string, []task, error) {
 		if it.Disabled {
 			continue
 		}
-		if err = platforms(it.Platforms); err != nil {
+		if it.Platforms, err = normalizePlatforms(it.Platforms); err != nil {
 			return bad(err)
 		}
 		if !validName(it.Name) || (it.Kind != "demo" && it.Kind != "example") {
@@ -206,6 +213,9 @@ func resolve(path string, c Config) (Config, string, []task, error) {
 			if len(it.Platforms) > 0 && !contains(it.Platforms, p) {
 				continue
 			}
+			if strings.EqualFold(filepath.Ext(it.Path), ".uproject") && p != "Windows" && p != "Linux" {
+				return bad(fmt.Errorf("%s: direct project jobs support Windows and Linux; use a platform-specific script for %s", it.Name, p))
+			}
 			k := strings.ToLower(it.Name + "/" + p)
 			if names[k] {
 				return bad(fmt.Errorf("duplicate target %s", k))
@@ -225,44 +235,5 @@ func Plan(path string, c Config) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	lines := []string{"Output · " + c.Output}
-	if !c.SkipPlugin {
-		lines = append(lines, "Plugin · "+c.Plugin)
-	}
-	if c.SDKScript != "" && contains(c.Platforms, "Linux") {
-		lines = append(lines, "Linux SDK script · "+c.SDKScript)
-	}
-	var missing []string
-	for _, j := range jobs {
-		lines = append(lines, j.String())
-		f := c.Plugin
-		if j.item != nil {
-			f = j.item.Path
-		}
-		if !exists(f) && !contains(missing, f) {
-			missing = append(missing, f)
-		}
-		if j.item != nil && !strings.EqualFold(filepath.Ext(f), ".uproject") {
-			continue
-		}
-		engine := engineDir(c, j.version)
-		if !exists(uat(engine)) && !contains(missing, uat(engine)) {
-			missing = append(missing, uat(engine))
-		}
-		if j.platform == "Linux" || j.item == nil && contains(c.Platforms, "Linux") {
-			target := filepath.Join(engine, "Engine", "Binaries", "Linux", "UnrealGame-Linux-Shipping.target")
-			if exists(filepath.Join(engine, "Engine", "Build", "InstalledBuild.txt")) && !exists(target) {
-				if !contains(missing, target) {
-					missing = append(missing, target)
-				}
-			}
-			if c.SDKScript != "" && !exists(c.SDKScript) && !contains(missing, c.SDKScript) {
-				missing = append(missing, c.SDKScript)
-			}
-		}
-	}
-	if len(missing) > 0 {
-		return lines, fmt.Errorf("missing files (enable the target platform in Unreal Engine Options if applicable)\n%s", strings.Join(missing, "\n"))
-	}
-	return lines, nil
+	return checkPlan(c, jobs)
 }
