@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,19 +18,43 @@ import (
 )
 
 func (g *GUIApp) performPIVSign(win fyne.Window, challenge string, appendStatus func(string, ...any), onCancel func()) (string, error) {
-	pinChan := make(chan string)
+	pinChan := make(chan string, 1)
+	session := make(chan context.Context, 1)
 	fyne.Do(func() {
+		ctx := g.publisherContext
+		session <- ctx
+		if ctx == nil || ctx.Err() != nil {
+			return
+		}
 		entry := widget.NewPasswordEntry()
-		dialog.ShowCustomConfirm("YubiKey PIN Required", "Sign", "Cancel", entry, func(b bool) {
+		d := dialog.NewCustomConfirm("YubiKey PIN Required", "Sign", "Cancel", entry, func(b bool) {
 			if b {
 				pinChan <- entry.Text
 			} else {
 				pinChan <- ""
 			}
+			entry.SetText("")
 		}, win)
+		stop := context.AfterFunc(ctx, func() {
+			fyne.Do(func() { entry.SetText(""); d.Hide() })
+		})
+		d.SetOnClosed(func() { stop() })
+		d.Show()
 	})
 
-	pin := <-pinChan
+	ctx := <-session
+	if ctx == nil {
+		return "", context.Canceled
+	}
+	var pin string
+	select {
+	case pin = <-pinChan:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if pin == "" {
 		if onCancel != nil {
 			onCancel()
@@ -84,5 +109,8 @@ func (g *GUIApp) performPIVSign(win fyne.Window, challenge string, appendStatus 
 		return "", fmt.Errorf("sign failed: %v", err)
 	}
 
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	return base64.StdEncoding.EncodeToString(sig), nil
 }

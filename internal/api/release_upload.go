@@ -212,8 +212,15 @@ type uploadTargets struct {
 
 // Single-file delivery can also select ZIPs from older releases. Apply the
 // plugin encryption requirement even when no release.json is available.
-func checkPublicArchive(path string) error {
+func CheckPublicArchive(path string) error {
+	return checkPublicZIP(path, false)
+}
+
+func checkPublicZIP(path string, requirePlugin bool) error {
 	if !strings.EqualFold(filepath.Ext(path), ".zip") {
+		if requirePlugin {
+			return errors.New("encrypted plugins require a ZIP archive")
+		}
 		return nil
 	}
 	r, err := zip.OpenReader(path)
@@ -230,6 +237,9 @@ func checkPublicArchive(path string) error {
 	}
 	if hasPlugin && !encrypted {
 		return fmt.Errorf("%s contains an unencrypted plugin. Export it with Prepare Plugin for Publishing first", filepath.Base(path))
+	}
+	if requirePlugin && !hasPlugin {
+		return fmt.Errorf("%s does not contain a plugin descriptor", filepath.Base(path))
 	}
 	return nil
 }
@@ -302,7 +312,7 @@ func UploadRelease(ctx context.Context, in ReleaseUpload, sign func(challenge st
 			return fmt.Errorf("%s does not match the approved release inventory", a.Name)
 		}
 		if in.Scope == "public-demo" {
-			if err := checkPublicArchive(actual.Path); err != nil {
+			if err := CheckPublicArchive(actual.Path); err != nil {
 				return err
 			}
 		}

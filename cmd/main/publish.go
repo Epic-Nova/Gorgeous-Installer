@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"golang.org/x/term"
+	"gorgeous-installer/internal/publisheraccess"
 	"gorgeous-installer/internal/publishing"
 	"os"
 	"os/signal"
@@ -48,6 +49,17 @@ func readArchivePassword(stdin bool) (string, error) {
 	return a, nil
 }
 func publish(args []string) int {
+	return runPublish(args, publisheraccess.Ready)
+}
+
+func runPublish(args []string, ready func() bool) int {
+	locked := func() int {
+		fmt.Fprintln(os.Stderr, "Publisher locked. Enable developer mode and connect the configured publisher YubiKey.")
+		return 1
+	}
+	if !ready() {
+		return locked()
+	}
 	f := flag.NewFlagSet("publish", flag.ContinueOnError)
 	file := f.String("config", publishing.Discover(), "GorgeousPublish.json path")
 	build := f.Bool("build", false, "run the displayed local build (trusted profiles only)")
@@ -117,6 +129,9 @@ func publish(args []string) int {
 		if err != nil {
 			return fail(err)
 		}
+	}
+	if !ready() {
+		return locked()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()

@@ -208,7 +208,7 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 	binDevModeCheck.SetChecked(appSettings.BinDevMode)
 
 	devHelpBtn := widget.NewButtonWithIcon("", theme.QuestionIcon(), func() {
-		g.showAnimatedDialog("Developer Mode", "Save Developer Mode and connect a YubiKey with a PIV signing certificate to unlock Publisher. Prepare works locally without a key. API connections require HTTPS and separate network consent.\n\nWhen enabled on a local codebase, Installer Source Updates are disabled to prevent overwriting your local edits.", false)
+		g.showAnimatedDialog("Developer Mode", "Save Developer Mode and connect a YubiKey with a PIV signing certificate to unlock Publisher and Prepare. API connections require HTTPS and separate network consent.\n\nWhen enabled on a local codebase, Installer Source Updates are disabled to prevent overwriting your local edits.", false)
 	})
 
 	devVBox := container.NewVBox(

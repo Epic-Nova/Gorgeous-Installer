@@ -84,9 +84,9 @@ go run ./cmd/main -cli -project "/path/to/Game.uproject"
 
 For Windows build and signing instructions, see the [developer guide](.github/DEVELOPMENT.md). For example payload layouts and publishing, see [Examples](Documentation/EXAMPLES.md).
 
-The release build scripts use compressed embedded assets. UPX is optional and enabled with `-UseUPX` on Windows or `--use-upx` on Linux.
+Published installers use compressed embedded assets and UPX. The Publisher selects `-UseUPX` on Windows or `--use-upx` on Linux and tests the executable before generating its checksum. Local development builds can skip UPX.
 
-Use **Prepare Plugin for Publishing** or `gorgeous-installer publish` to preflight and build a plugin, playable demos and example packs from one JSON profile. To review the output and authorize delivery, use the Publisher workflow or `gorgeous-installer deliver`. The [release guide](Documentation/Publishing.md) includes a complete example profile.
+Connect your publisher YubiKey and enable developer mode for this installation. Use **Publisher → Prepare Plugin for Publishing** or `gorgeous-installer publish` to check and build a plugin, playable demos and example packs from one JSON profile. To review the output and authorize delivery, use the Publisher workflow or `gorgeous-installer deliver`. The [release guide](Documentation/Publishing.md) includes a complete example profile.
 
 ## 🧭 How it works
 

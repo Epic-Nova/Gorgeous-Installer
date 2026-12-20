@@ -20,7 +20,7 @@ import (
 func TestPublisherDestinationsAreLocalAndBindSidecars(t *testing.T) {
 	t.Setenv("GORGEOUS_OFFLINE", "1")
 	path := filepath.Join(t.TempDir(), "Installer.zip")
-	data := []byte("fixture")
+	data := releaseZIPFixture(t, false)
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -75,11 +75,9 @@ func TestPublisherDashboardLoadsPreparedProfileOffline(t *testing.T) {
 	defer win.Close()
 	g := &GUIApp{win: win}
 	publisher := g.buildPublisherPanel(win, func(string, ...any) {}, func() {})
-	prepare := buildPreparePanel(win, func(path, slug string) {
-		g.deliveryProfile.SetText(path)
-		g.deliverySlug.SetText(slug)
-	})
-	if g.deliveryProfile.Text != filepath.Join(dir, c.Output, "release.json") || g.deliverySlug.Text != c.Slug {
+	prepare := (&preparePanel{win: win, onRelease: g.linkPreparedProfile}).view()
+	if g.deliveryProfile.Text != filepath.Join(dir, c.Output, "release.json") || g.deliveryFields.plugin.Text != c.Slug ||
+		g.registrationProfile.Text != g.deliveryProfile.Text || g.registrationFields.plugin.Text != c.Slug || g.registryFields.plugin.Text != c.Slug {
 		t.Fatal("release path and slug must follow the profile")
 	}
 	for _, page := range []struct {

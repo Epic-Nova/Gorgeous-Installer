@@ -43,7 +43,34 @@ func (g *GUIApp) buildManageContentSection(win fyne.Window, appendStatus func(st
 					if v.IsMasterUpdate {
 						label += "  ·  master"
 					}
-					details.Add(widget.NewLabel(label))
+					promote := widget.NewButton("Make current", func() {
+						dialog.ShowConfirm("Make this version current?", s.SystemId+"  ·  "+v.Version, func(ok bool) {
+							if !ok {
+								return
+							}
+							go func() {
+								challenge, err := api.GetPublishChallenge(s.SystemId)
+								if err == nil {
+									var signature string
+									signature, err = g.performPIVSign(win, challenge, appendStatus, nil)
+									if err == nil {
+										err = api.PromoteSystemVersion(s.SystemId, v.Version, signature)
+									}
+								}
+								fyne.Do(func() {
+									if err != nil {
+										dialog.ShowError(err, win)
+										return
+									}
+									refreshAll()
+								})
+							}()
+						}, win)
+					})
+					if v.IsMasterUpdate {
+						promote.Disable()
+					}
+					details.Add(container.NewBorder(nil, nil, nil, promote, widget.NewLabel(label)))
 				}
 				body.Add(widget.NewAccordion(widget.NewAccordionItem(fmt.Sprintf("Versions (%d)", len(s.Versions)), details)))
 			}
@@ -173,19 +200,6 @@ func (g *GUIApp) showEditDialog(sys api.SystemItem, win fyne.Window, refreshList
 	}
 	contentPathsEntry.SetPlaceHolder("One path per line")
 
-	var versionOptions []string
-	for _, v := range sys.Versions {
-		versionOptions = append(versionOptions, v.Version)
-	}
-	if len(versionOptions) == 0 {
-		versionOptions = append(versionOptions, "None")
-	}
-
-	versionSelector := widget.NewSelect(versionOptions, nil)
-	versionSelector.SetSelected(versionOptions[0])
-	promoteCheck := widget.NewCheck("Set as Master Update", nil)
-	promoteCheck.SetChecked(true)
-
 	isCoreCheck := widget.NewCheck("Is Core System", nil)
 	isCoreCheck.SetChecked(sys.IsCoreSystem)
 
@@ -213,8 +227,6 @@ func (g *GUIApp) showEditDialog(sys api.SystemItem, win fyne.Window, refreshList
 		formItems = append(formItems, widget.NewFormItem("Target Plugin Name", targetPluginEntry))
 	}
 
-	formItems = append(formItems, widget.NewFormItem("Promote Version", container.NewVBox(versionSelector, promoteCheck)))
-
 	dialog.ShowForm("Edit System "+sys.SystemId, "Save", "Cancel", formItems, func(b bool) {
 		if b {
 			regData := api.SystemRegistrationData{
@@ -231,22 +243,8 @@ func (g *GUIApp) showEditDialog(sys api.SystemItem, win fyne.Window, refreshList
 				regData.ContentPaths = parsePaths(contentPathsEntry.Text)
 			}
 
-			doPromote := promoteCheck.Checked
-			selectedVer := versionSelector.Selected
-
 			go func() {
 				g.patchSystem(win, sys.SystemId, regData, appendStatus)
-
-				if doPromote && selectedVer != "None" {
-					appendStatus("Promoting %s v%s to Master Update...", sys.SystemId, selectedVer)
-					err := api.PromoteSystemVersion(sys.SystemId, selectedVer)
-					if err != nil {
-						appendStatus("Failed to promote update: %v", err)
-					} else {
-						appendStatus("Successfully promoted %s v%s", sys.SystemId, selectedVer)
-					}
-				}
-
 				fyne.Do(func() {
 					refreshList()
 				})
@@ -313,7 +311,7 @@ func (g *GUIApp) deleteSystem(win fyne.Window, systemId string, refreshList func
 		}
 		appendStatus("Successfully deleted %s", systemId)
 		if refreshList != nil {
-			refreshList()
+			fyne.Do(refreshList)
 		}
 	}()
 }
@@ -341,7 +339,7 @@ func (g *GUIApp) deleteSystemVersion(win fyne.Window, systemId, version string, 
 		}
 		appendStatus("Successfully deleted %s v%s", systemId, version)
 		if refreshList != nil {
-			refreshList()
+			fyne.Do(refreshList)
 		}
 	}()
 }

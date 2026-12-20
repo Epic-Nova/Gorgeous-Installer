@@ -255,6 +255,10 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		isInstallerBinary := false
 
 		runPublish := func() {
+			session := g.publisherContext
+			if session == nil || session.Err() != nil {
+				return
+			}
 			notes := changelogEntry.Text
 			if strings.TrimSpace(notes) == "" {
 				g.showAnimatedDialog("Error", "please provide a release notes URL", true)
@@ -296,8 +300,11 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 				var regData *api.SystemRegistrationData
 				if err != nil {
 					if err == api.ErrSystemNotFound {
-						regChan := make(chan *api.SystemRegistrationData)
+						regChan := make(chan *api.SystemRegistrationData, 1)
 						fyne.Do(func() {
+							if session.Err() != nil {
+								return
+							}
 							if progress != nil {
 								progress.Hide()
 							}
@@ -332,7 +339,10 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 							}, win)
 						})
 
-						regData = <-regChan
+						select {
+						case regData = <-regChan:
+						case <-session.Done():
+						}
 						if regData == nil {
 							fyne.Do(func() {
 								appendStatus("Publish cancelled (registration aborted).")
@@ -343,7 +353,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 						}
 
 						fyne.Do(func() {
-							if progress != nil {
+							if progress != nil && session.Err() == nil {
 								progress.Show()
 							}
 						})
@@ -618,7 +628,9 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 						progress.Hide()
 						publishBtn.SetRunning(false)
 						publishBtn.SetEnabled(true)
-						dialog.ShowError(err, win)
+						if session.Err() == nil {
+							dialog.ShowError(err, win)
+						}
 					})
 					return
 				}
@@ -795,15 +807,31 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		releaseSection("Publish an update", container.NewVBox(releaseText("Register a version with the update service. Include release notes and sign the request with your YubiKey."), newGTLabel("Release notes URL"), changelogEntry, publishBtn))))
 	updates := container.NewHSplit(source, actions)
 	updates.Offset = .58
-	tabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("Deliver files", theme.UploadIcon(), g.buildDeliveryPanel(win, appendStatus)),
-		container.NewTabItemWithIcon("Updates", theme.ViewRefreshIcon(), container.NewPadded(updates)),
+	var tabs *container.AppTabs
+	updateTabs := container.NewAppTabs(
+		container.NewTabItem("Register files", g.buildDeliveryPanel(win, appendStatus, true)),
+		container.NewTabItem("Build from source", container.NewPadded(updates)))
+	editRelease := func(target api.StoredRelease) {
+		g.registrationFields.selectTarget(target)
+		g.registrationFromProfile.SetChecked(false)
+		g.registrationFile.SetText("")
+		updateTabs.SelectIndex(0)
+		tabs.SelectIndex(1)
+	}
+	manageTabs := container.NewAppTabs(
+		container.NewTabItem("Registered files", g.buildRegistryPanel(win, appendStatus, editRelease)),
+		container.NewTabItem("Update service", g.buildManageContentSection(win, appendStatus)))
+	tabs = container.NewAppTabs(
+		container.NewTabItemWithIcon("Deliver files", theme.UploadIcon(), g.buildDeliveryPanel(win, appendStatus, false)),
+		container.NewTabItemWithIcon("Updates", theme.ViewRefreshIcon(), updateTabs),
 		container.NewTabItemWithIcon("Example installers", theme.StorageIcon(), container.NewVScroll(g.buildExamplePublisherPanel(win, appendStatus))),
-		container.NewTabItemWithIcon("Manage releases", theme.SettingsIcon(), g.buildManageContentSection(win, appendStatus)))
+		container.NewTabItemWithIcon("Manage releases", theme.SettingsIcon(), manageTabs))
 	prepare := widget.NewButtonWithIcon("Prepare Plugin for Publishing", theme.DocumentCreateIcon(), openPrepare)
 	header := container.NewBorder(nil, nil, nil, prepare, container.NewHBox(releaseTitle("Publisher"), newGTLabel("YubiKey  ·  PIV")))
 	surface := publisherSurface(container.NewPadded(container.NewBorder(header, nil, nil, nil, tabs)))
 	tabs.OnSelected = func(*container.TabItem) { surface.Refresh() }
+	updateTabs.OnSelected = tabs.OnSelected
+	manageTabs.OnSelected = tabs.OnSelected
 	return surface
 }
 

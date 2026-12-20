@@ -34,6 +34,7 @@ import (
 	"gorgeous-installer/internal/buildinfo"
 	"gorgeous-installer/internal/config"
 	"gorgeous-installer/internal/installer"
+	"gorgeous-installer/internal/publisheraccess"
 	"gorgeous-installer/internal/settings"
 	"gorgeous-installer/internal/unreal"
 	"gorgeous-installer/internal/updater"
@@ -351,8 +352,12 @@ type GUIApp struct {
 	toastLayer  *fyne.Container
 	toastLayout *toastLayout
 
-	deliveryProfile, deliverySlug *widget.Entry
-	stopDelivery                  context.CancelFunc
+	deliveryProfile, registrationProfile, registrationFile *widget.Entry
+	deliveryFields, registrationFields, registryFields     *releaseFields
+	registrationFromProfile                                *widget.Check
+	stopDelivery                                           context.CancelFunc
+	publisherContext                                       context.Context
+	revokePublisher                                        context.CancelFunc
 }
 
 // ─── Custom Layouts ──────────────────────────────────────────────────────────
@@ -569,10 +574,14 @@ func (g *GUIApp) Run() {
 	var mainShell fyne.CanvasObject
 
 	var currentVisiblePanel fyne.CanvasObject
+	gate := publisherGate{pendingProfile: strings.EqualFold(filepath.Ext(os.Getenv("GORGEOUS_PUBLISH_PROFILE")), ".json") && g.IntegrationArchive == "" && g.ProjectPath == ""}
 
 	switchToPanel := func(id panelID) {
+		if !gate.allows(id) {
+			return
+		}
 		for pid, btn := range navBtns {
-			btn.SetActive(pid == id)
+			btn.SetActive(pid == id || pid == panelPublisher && id == panelPrepare)
 		}
 
 		target := panelObjs[id]
@@ -879,9 +888,7 @@ func (g *GUIApp) Run() {
 			appendStatus("Stopping active compilation before closing...")
 			cancel()
 		}
-		if g.stopDelivery != nil {
-			g.stopDelivery()
-		}
+		g.lockPublisher(win, false)
 		win.SetCloseIntercept(nil)
 		win.Close()
 	})
@@ -1080,10 +1087,18 @@ func (g *GUIApp) Run() {
 
 	// New dynamic panels
 	panelObjs[panelProjectMgr] = g.buildProjectsPanel(win, appendStatus)
-	panelObjs[panelPublisher] = g.buildPublisherPanel(win, appendStatus, func() { switchToPanel(panelPrepare) })
-	panelObjs[panelPrepare] = buildPreparePanel(win, func(path, slug string) {
-		g.deliveryProfile.SetText(path)
-		g.deliverySlug.SetText(slug)
+	publisherHost, prepareHost := container.NewStack(), container.NewStack()
+	panelObjs[panelPublisher], panelObjs[panelPrepare] = publisherHost, prepareHost
+	var prepare *preparePanel
+	createPublisher := func() {
+		publisherHost.Add(g.buildPublisherPanel(win, appendStatus, func() { switchToPanel(panelPrepare) }))
+		prepare = &preparePanel{win: win, onRelease: g.linkPreparedProfile}
+		prepareHost.Add(prepare.view())
+	}
+	win.SetOnClosed(func() {
+		if prepare != nil && prepare.cancel != nil {
+			prepare.cancel()
+		}
 	})
 	panelObjs[panelSettings] = g.buildSettingsPanel(win, appendStatus)
 	initialPanel := panelInstaller
@@ -1093,11 +1108,7 @@ func (g *GUIApp) Run() {
 			archive = adjacentIntegrationPack(filepath.Dir(exe))
 		}
 	}
-	if strings.EqualFold(filepath.Ext(os.Getenv("GORGEOUS_PUBLISH_PROFILE")), ".json") && g.IntegrationArchive == "" && g.ProjectPath == "" {
-		initialPanel = panelPrepare
-		win.Resize(fyne.NewSize(1100, 740))
-		win.CenterOnScreen()
-	} else if archive != "" {
+	if archive != "" {
 		initialPanel = panelIntegrations
 	}
 	panelObjs[panelIntegrations] = buildIntegrationPanel(win, archive, g.ProjectPath)
@@ -1129,10 +1140,6 @@ func (g *GUIApp) Run() {
 
 	navProjMgr := newNavButton(theme.FolderIcon(), "Projects", func() { switchToPanel(panelProjectMgr) })
 	navBtns[panelProjectMgr] = navProjMgr
-
-	navPrepare := newNavButton(theme.DocumentCreateIcon(), "Prepare", func() { switchToPanel(panelPrepare) })
-	navPrepare.SetActive(initialPanel == panelPrepare)
-	navBtns[panelPrepare] = navPrepare
 
 	navPublisher := newNavButton(theme.UploadIcon(), "Publisher", func() { switchToPanel(panelPublisher) })
 	navBtns[panelPublisher] = navPublisher
@@ -1170,7 +1177,6 @@ func (g *GUIApp) Run() {
 	}
 	navItems.Add(futureDivider)
 	navItems.Add(navProjMgr)
-	navItems.Add(navPrepare)
 
 	sidebarContent := container.NewBorder(navItems, container.NewPadded(navSettings), nil, nil, nil)
 	sidebar := container.NewStack(newGTRoundedSurface(gtSidebar, 20, sidebarContent))
@@ -1355,15 +1361,7 @@ func (g *GUIApp) Run() {
 					// (which causes the green LED to stay solid/blink constantly)
 					configured = lastCardConfigured
 				} else {
-					// quick test: can we open and read the signature cert?
-					yk, err := piv.Open(cardName)
-					if err == nil {
-						_, err = yk.Certificate(piv.SlotSignature)
-						if err == nil {
-							configured = true
-						}
-						yk.Close()
-					}
+					configured = publisheraccess.Configured(cardName)
 					lastCardName = cardName
 					lastCardConfigured = configured
 				}
@@ -1374,33 +1372,31 @@ func (g *GUIApp) Run() {
 
 			// Must be DevMode AND have a configured YubiKey
 			currentSettings, settingsErr := settings.LoadSettings()
-			shouldShow := settingsErr == nil && configured && (!currentSettings.InstalledNatively && currentSettings.DevMode ||
-				currentSettings.InstalledNatively && currentSettings.BinDevMode)
+			shouldShow := settingsErr == nil && configured && publisheraccess.Enabled(currentSettings)
 
-			if shouldShow && !isPublisherVisible {
-				isPublisherVisible = true
+			if shouldShow != isPublisherVisible {
+				isPublisherVisible = shouldShow
 				fyne.Do(func() {
-					found := false
-					for _, obj := range navItems.Objects {
-						if obj == navPublisher {
-							found = true
-							break
-						}
+					if shouldShow {
+						g.unlockPublisher()
 					}
-					if !found {
+					gate.update(shouldShow, createPublisher, func() { switchToPanel(panelPrepare) }, func() {
+						navItems.Remove(navPublisher)
+						prepare.clearPassword()
+						if prepare.cancel != nil {
+							prepare.cancel()
+						}
+						active := currentVisiblePanel == publisherHost || currentVisiblePanel == prepareHost
+						g.lockPublisher(win, active)
+						if active {
+							switchToPanel(panelInstaller)
+						}
+					})
+					if shouldShow {
 						navItems.Add(navPublisher)
-						navItems.Refresh()
 						g.showPublisherUnlockedToast()
 					}
-				})
-			} else if !shouldShow && isPublisherVisible {
-				isPublisherVisible = false
-				fyne.Do(func() {
-					navItems.Remove(navPublisher)
 					navItems.Refresh()
-					if currentVisiblePanel == panelObjs[panelPublisher] {
-						switchToPanel(panelInstaller)
-					}
 				})
 			}
 

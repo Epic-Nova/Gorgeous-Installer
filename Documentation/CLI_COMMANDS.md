@@ -61,7 +61,7 @@ gorgeous-installer --offline --cli --validate-sha --sha-file "Downloads/LoadingS
 
 ## Prepare a Release
 
-`publish` previews and checks the local build plan by default. See [Publishing](Publishing.md) for the profile format and examples.
+Connect the configured publisher YubiKey and enable developer mode for the active installation. `publish` previews and checks the local build plan by default. See [Publishing](Publishing.md) for the profile format and examples.
 
 | Flag | Effect |
 | :--- | :--- |
@@ -78,7 +78,7 @@ Use a terminal for the hidden plugin ZIP password prompt and confirmation. Use `
 
 ## Deliver Artifacts
 
-`deliver` validates the local files and previews their destination keys.
+`deliver` validates local files and previews their destination keys. Repeat `--file` for several related artifacts. The [release type and action reference](Publishing.md#release-types-and-actions) covers all 14 kinds and the signed registry operations.
 
 ```sh
 gorgeous-installer deliver --release "Exports/release.json"

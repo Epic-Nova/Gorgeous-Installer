@@ -277,20 +277,27 @@ func PublishSystem(systemId, version, changelog, signature, checksum, payloadPat
 	return nil
 }
 
-func PromoteSystemVersion(systemId, version string) error {
-	req, err := http.NewRequest("PATCH", fmt.Sprintf("%s/systems/%s/versions/%s/promote", BaseURL, systemId, version), nil)
+func PromoteSystemVersion(systemId, version, signature string) error {
+	if !validUploadID(systemId, 128) || !validUploadID(version, 128) || signature == "" {
+		return errors.New("promotion requires a system, version and publisher signature")
+	}
+	body, err := json.Marshal(map[string]string{"signature": signature})
 	if err != nil {
 		return err
 	}
-	resp, err := httpClient.Do(req)
+	req, err := http.NewRequest("PATCH", fmt.Sprintf("%s/systems/%s/versions/%s/promote", BaseURL, systemId, version), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := releaseClient(30 * time.Second).Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("promote failed: %d - %s", resp.StatusCode, string(body))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("promote failed: %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -322,7 +329,7 @@ type SystemItem struct {
 }
 
 func (s *SystemItem) IsPackUpdate() bool {
-	return len(s.SourcePaths) > 0 && len(s.ContentPaths) > 0
+	return !s.IsInstallerUpdate() && (s.IsCoreSystem || len(s.SourcePaths) > 0 || len(s.ContentPaths) > 0)
 }
 
 func (s *SystemItem) IsInstallerUpdate() bool {
@@ -330,10 +337,7 @@ func (s *SystemItem) IsInstallerUpdate() bool {
 }
 
 func (s *SystemItem) IsPluginUpdate() bool {
-	if strings.HasPrefix(s.SystemId, "GorgeousInstaller") {
-		return false
-	}
-	return len(s.SourcePaths) == 0 && len(s.ContentPaths) == 0
+	return !s.IsInstallerUpdate() && !s.IsPackUpdate()
 }
 
 type SystemsResponse struct {

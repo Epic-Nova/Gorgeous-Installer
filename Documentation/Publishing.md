@@ -1,6 +1,6 @@
 # Prepare and Deliver an Unreal Release
 
-Use the Installer to build a local release from a JSON profile, verify its files, and deliver the selected artifacts. In the GUI, open **Prepare Plugin for Publishing** to review the plan, build the release, and cancel a running build. The **Publisher** workflow uses the release manifest for delivery.
+Use Gorgeous Installer to build a local release from a JSON profile, verify its files and deliver the selected artifacts. Enable developer mode for the active installation and connect the publisher YubiKey with a PIV signing certificate in slot 9C. Open **Publisher → Prepare Plugin for Publishing** to review the plan, build the release and cancel a running build. An existing profile can supply defaults after unlocking. The CLI uses the same developer mode and key requirement for `publish`, including preflight.
 
 ## Set up the profile
 
@@ -56,7 +56,7 @@ gorgeous-installer publish --config GorgeousPublish.json --build
 
 The first command displays selected jobs and preflight checks. Add `--build` after reviewing the profile and its scripts. With Windows and Linux selected, install both targets in each relevant Unreal Engine version. On a Windows host, set `LINUX_MULTIARCH_ROOT` to a matching SDK or provide an optional `sdkScript` in the profile. A PowerShell SDK resolver must expose `Resolve-GorgeousLinuxSdk` and return the SDK root containing `x86_64-unknown-linux-gnu`.
 
-For versioned plugin builds, commit the plugin's source and asset changes before building. The Installer stamps the exported plugin's `VersionName` with the checked-out Git revision and accepts a local descriptor change limited to `VersionName`. It prompts for the password and confirmation without echoing either value. For CI, redirect one line from your secret provider and add `--password-stdin`. Enter the password in the GUI for a desktop build.
+For versioned plugin builds, commit the plugin's source and asset changes before building. The Installer stamps the exported plugin's `VersionName` with the checked-out Git revision and accepts a local descriptor change limited to `VersionName`. It prompts for the password and confirmation without echoing either value. On a build machine with the publisher key connected, redirect one line from your secret provider and add `--password-stdin`. Enter the password in the GUI for a desktop build.
 
 - Plugin archives use names such as `GorgeousLoadingScreens_UE_5.4_Win64+Linux.zip`. Windows UAT can produce the precompiled Linux game target. To include native Linux editor modules, set `GORGEOUS_LINUX_ENGINE_ROOT` to the parent of the Linux engine installations accessible from WSL.
 - A demo or example `.uproject` produces a `-Windows.zip` or `-Linux.tar.gz` archive. The configured scripts can also emit manual packs, source archives and installers.
@@ -87,4 +87,28 @@ gorgeous-installer deliver --file "Exports/System-Payload.zip" --scope system --
 gorgeous-installer deliver --file "Exports/Integration-Pack.zip" --scope integration-pack --plugin GorgeousCore --pack-id Integration-Pack --version 1.0.0
 ```
 
-Publish catalog metadata through the system publishing workflow when the release needs a registered version. The `deliver` command transfers prepared files.
+## Release types and actions
+
+**Deliver files** sends the selected files to their reviewed destinations. **Updates** registers files already in storage or uploads them before registration. **Manage releases** lists versions and lets you promote or retire a registration. Retiring a version leaves the stored files in place. Use the same kind, plugin identifier and pack identifier throughout each workflow.
+
+| Destination | Supported kinds | Additional selection |
+| --- | --- | --- |
+| `public/demos/<slug>/` | `demo`, `example`, `encrypted-plugin`, `content-example`, `project-example`, `game-feature-example` | Public folder name |
+| `systems/<plugin>/v<version>/` | `system`, `content`, `code`, `hybrid`, `plugin-update`, `installer-source`, `installer-binary` | The installer identifiers are `GorgeousInstaller-Source` and `GorgeousInstaller-Bin` |
+| `integration-packs/<plugin>/<pack-id>/v<version>/` | `integration-pack` | Owning plugin and pack identifier |
+
+Public keys are shared across versions. Use unique filenames if you need to keep earlier public downloads available. Identifiers and file names start with a letter or digit and use letters, digits, periods, underscores, plus signs and hyphens. Avoid consecutive periods and trailing periods.
+
+Repeat `--file` to deliver or register multiple related files. With `--release`, omit `--kind` to select the entire prepared inventory, or choose `demo`, `encrypted-plugin` or `example`. Selecting an example subtype applies that label to the inventory's example entries. The profile supplies the slug for prepared releases. Select private types by file.
+
+**Registered files** manages the signed artifact registry. **Update service** manages the existing catalog used by installed clients. Making an artifact current in the registry keeps those client feeds unchanged.
+
+These commands preview operations on an integration pack. Review the keys and metadata, then append `--apply --allow-network` for a signed operation. The `register` action verifies the existing object size and checksum. The `update` action uploads the selected file before registration. Both accept `--release` for a prepared set of public files.
+
+```sh
+gorgeous-installer deliver --action list --kind integration-pack --plugin GorgeousCore --pack-id Interaction
+gorgeous-installer deliver --action register --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.0 --file Interaction.zip
+gorgeous-installer deliver --action update --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.1 --file Interaction.zip
+gorgeous-installer deliver --action promote --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.1
+gorgeous-installer deliver --action delete --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.0
+```

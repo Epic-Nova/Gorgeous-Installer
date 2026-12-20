@@ -22,6 +22,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"gorgeous-installer/internal/publisheraccess"
 	"gorgeous-installer/internal/publishing"
 )
 
@@ -88,6 +89,9 @@ func releasePath(win fyne.Window, entry *widget.Entry, extensions ...string) fyn
 			if r != nil {
 				path := normalizeURIPath(r.URI())
 				r.Close()
+				if entry.MultiLine && strings.TrimSpace(entry.Text) != "" {
+					path = strings.TrimSpace(entry.Text) + "\n" + path
+				}
 				entry.SetText(path)
 			}
 		}, win)
@@ -102,17 +106,6 @@ func releasePlatforms() *widget.CheckGroup {
 	group := widget.NewCheckGroup([]string{"Windows", "Linux"}, nil)
 	group.Horizontal = true
 	return group
-}
-
-func buildPreparePanel(win fyne.Window, onRelease func(string, string)) fyne.CanvasObject {
-	p := &preparePanel{win: win, onRelease: onRelease}
-	view := p.view()
-	win.SetOnClosed(func() {
-		if p.cancel != nil {
-			p.cancel()
-		}
-	})
-	return view
 }
 
 func (p *preparePanel) view() fyne.CanvasObject {
@@ -396,6 +389,11 @@ func (p *preparePanel) preflight() {
 func (p *preparePanel) run() {
 	p.refreshBuild()
 	if p.build.Disabled() {
+		return
+	}
+	if !publisheraccess.Ready() {
+		p.clearPassword()
+		p.message("Publisher access required", accentError)
 		return
 	}
 	path, c := p.profile.Text, p.config()

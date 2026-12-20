@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -24,7 +25,19 @@ func deliveryFixture(t *testing.T) (string, string) {
 		}
 		return path
 	}
-	data := []byte("demo contents")
+	var buf bytes.Buffer
+	writer := zip.NewWriter(&buf)
+	payload, err := writer.Create("demo.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = payload.Write([]byte("demo contents")); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
 	file := write("Example.zip", data)
 	sidecar := []byte(fmt.Sprintf("%x  Example.zip\n", sha256.Sum256(data)))
 	write("Example.zip.sha256", sidecar)
