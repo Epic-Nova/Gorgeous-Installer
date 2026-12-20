@@ -139,3 +139,17 @@ gorgeous-installer deliver --action update --kind integration-pack --plugin Gorg
 gorgeous-installer deliver --action promote --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.1
 gorgeous-installer deliver --action delete --kind integration-pack --plugin GorgeousCore --pack-id Interaction --version 1.0
 ```
+
+## Send smaller updates
+
+Open **Publisher → Updates → Build from source → Publish an update**. Leave **Force full ZIP** off for automatic selection. Publish a new version of the same system from the same machine. The progress log shows the chosen upload, its size and the savings for a patch.
+
+1. The first successful full upload saves a local copy of the exact ZIP for that API and system. The update service advertises its latest eligible full version and SHA-256 digest.
+2. When the local copy matches, the publisher compares the ZIP bytes. It sends a binary patch only if it saves more than 10% and both archives fit the 2 GiB limit. A missing cache, an older API or a large rewrite selects a full ZIP automatically.
+3. The service reads the base and patch, reconstructs the ZIP in temporary storage and checks its SHA-256 before making a patch release visible. Only the patch needs a new object in S3. Keep the original ZIP while any version uses it.
+
+Every patch uses one complete base. You can skip intermediate releases. To start a new base, select **Force full ZIP** and publish a fresh version. A failed verification leaves the patch unpublished. Check the version in **Update service** before retrying an interrupted upload.
+
+The installer can use the cached base for self-updates. Older clients and Unreal Editor can still request the complete verified ZIP. The first download on a new machine can include both the base and patch. Clearing `GorgeousInstaller/deltas` in your user cache removes these local copies, including publisher ZIPs that may contain private source code.
+
+This applies to the update service. **Deliver files**, artifact registry uploads and public downloads, including encrypted plugin exports, continue to use complete files.

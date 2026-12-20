@@ -47,6 +47,7 @@ func TestPerformUpdateRequiresVerifiedPayload(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			scratch := t.TempDir()
+			isolateUpdateCache(t)
 			t.Setenv("TMP", scratch)
 			t.Setenv("TEMP", scratch)
 			t.Setenv("TMPDIR", scratch)

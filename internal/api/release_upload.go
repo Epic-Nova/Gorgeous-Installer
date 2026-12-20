@@ -142,15 +142,21 @@ func NewUploadArtifacts(path string) ([]UploadArtifact, error) {
 }
 
 func inspectUploadFile(ctx context.Context, path string) (UploadArtifact, os.FileInfo, error) {
+	if name := filepath.Base(path); !validUploadName(name) {
+		return UploadArtifact{}, nil, fmt.Errorf("unsupported upload filename %q", name)
+	}
+	return inspectLocalFile(ctx, path)
+}
+
+// Internal update patches share the same streaming checks as release files
+// without expanding the list of filenames accepted by Deliver files.
+func inspectLocalFile(ctx context.Context, path string) (UploadArtifact, os.FileInfo, error) {
 	var a UploadArtifact
 	full, err := filepath.Abs(path)
 	if err != nil {
 		return a, nil, err
 	}
 	a.Name, a.Path = filepath.Base(full), full
-	if !validUploadName(a.Name) {
-		return a, nil, fmt.Errorf("unsupported upload filename %q", a.Name)
-	}
 	info, err := os.Lstat(full)
 	if err != nil {
 		return a, nil, err
@@ -253,17 +259,21 @@ func releaseClient(timeout time.Duration) *http.Client {
 }
 
 func postReleaseRequest(ctx context.Context, route string, input, output any) error {
+	return postPublisherRequest(ctx, "releases/"+route, input, output, 30*time.Second)
+}
+
+func postPublisherRequest(ctx context.Context, route string, input, output any, timeout time.Duration) error {
 	data, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+"/releases/"+route, bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, BaseURL+"/"+route, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	response, err := releaseClient(30 * time.Second).Do(request)
+	response, err := releaseClient(timeout).Do(request)
 	if err != nil {
 		return err
 	}

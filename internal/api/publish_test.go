@@ -11,6 +11,14 @@ import (
 	"testing"
 )
 
+func isolatePublisherCache(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("LOCALAPPDATA", dir)
+	t.Setenv("XDG_CACHE_HOME", dir)
+	t.Setenv("HOME", dir)
+}
+
 func TestPublisherUploadRetainsConsentAndTLS(t *testing.T) {
 	var uploads atomic.Int32
 	var server *httptest.Server
@@ -41,7 +49,11 @@ func TestPublisherUploadRetainsConsentAndTLS(t *testing.T) {
 	if err := os.WriteFile(payload, []byte("sample payload"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	publish := func() error { return PublishSystem("sample", "1.0", "", "", "", payload, "", nil, nil, nil) }
+	isolatePublisherCache(t)
+	publish := func() error {
+		_, err := PublishSystem(t.Context(), "sample", PublishRequest{Version: "1.0"}, payload, nil, nil)
+		return err
+	}
 	if err := publish(); err != nil {
 		t.Fatal(err)
 	}

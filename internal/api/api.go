@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -19,8 +20,6 @@ var (
 	IsDevMode  = false
 	IsOffline  = false
 	httpClient = &http.Client{Timeout: 10 * time.Second}
-	// Large publisher payloads need a longer deadline while retaining network consent and TLS checks.
-	s3UploadClient = &http.Client{Timeout: 5 * time.Minute, Transport: consentTransport{}}
 )
 
 // No import-time probes or TLS downgrade. Consent is checked at every request.
@@ -48,13 +47,14 @@ func GenerateSoftLicenseHash(baseHash, salt string) string {
 }
 
 type InstallerUpdateResponse struct {
-	DownloadToken    string `json:"DownloadToken"`
-	SignatureEd25519 string `json:"SignatureEd25519"`
-	UpdateAvailable  bool   `json:"UpdateAvailable"`
-	LatestVersion    string `json:"LatestVersion"`
-	DownloadUrl      string `json:"DownloadUrl"`
-	ReleaseNotes     string `json:"ReleaseNotes"`
-	ChecksumSha256   string `json:"ChecksumSha256"`
+	Delta            *InstallerDelta `json:"Delta,omitempty"`
+	DownloadToken    string          `json:"DownloadToken"`
+	SignatureEd25519 string          `json:"SignatureEd25519"`
+	UpdateAvailable  bool            `json:"UpdateAvailable"`
+	LatestVersion    string          `json:"LatestVersion"`
+	DownloadUrl      string          `json:"DownloadUrl"`
+	ReleaseNotes     string          `json:"ReleaseNotes"`
+	ChecksumSha256   string          `json:"ChecksumSha256"`
 }
 
 func CheckInstallerUpdate(updateType string, currentVersion string) (*InstallerUpdateResponse, error) {
@@ -125,10 +125,12 @@ func VerifyLicense(systemId, moduleCoreHash, salt string) (*VerifyLicenseRespons
 }
 
 type PublishRequest struct {
-	Version   string `json:"version"`
-	Changelog string `json:"changelog"`
-	Signature string `json:"signature"`
-	Checksum  string `json:"checksum"`
+	Version     string        `json:"version"`
+	Changelog   string        `json:"changelog"`
+	Signature   string        `json:"signature"`
+	Checksum    string        `json:"checksum"`
+	PayloadSize int64         `json:"payload_size,omitempty"`
+	Delta       *PublishDelta `json:"delta,omitempty"`
 
 	TargetPluginName   string   `json:"target_plugin_name,omitempty"`
 	DisplayName        string   `json:"display_name,omitempty"`
@@ -140,54 +142,65 @@ type PublishRequest struct {
 }
 
 type PublishResponse struct {
-	Success          bool   `json:"Success"`
-	SystemId         string `json:"SystemId"`
-	PublishedVersion string `json:"PublishedVersion"`
-	UploadUrl        string `json:"UploadUrl"` // the pre-signed S3 url
-	Message          string `json:"Message"`
+	Success          bool              `json:"Success"`
+	SystemId         string            `json:"SystemId"`
+	PublishedVersion string            `json:"PublishedVersion"`
+	UploadUrl        string            `json:"UploadUrl"` // the pre-signed S3 url
+	UploadMode       string            `json:"UploadMode"`
+	Headers          map[string]string `json:"Headers"`
+	FinalizeToken    string            `json:"FinalizeToken"`
+	Message          string            `json:"Message"`
 }
 
 type ChallengeResponse struct {
-	Success   bool   `json:"Success"`
-	Error     string `json:"Error"`
-	Challenge string `json:"Challenge"`
-	ExpiresIn int    `json:"ExpiresIn"`
+	Success   bool       `json:"Success"`
+	Error     string     `json:"Error"`
+	Challenge string     `json:"Challenge"`
+	ExpiresIn int        `json:"ExpiresIn"`
+	DeltaBase *DeltaBase `json:"DeltaBase"`
 }
 
 var ErrSystemNotFound = errors.New("SystemNotFound")
 
 func GetPublishChallenge(systemId string) (string, error) {
-	req, err := http.NewRequest("GET", BaseURL+"/systems/"+systemId+"/challenge", nil)
-	if err != nil {
-		return "", err
-	}
+	resp, err := RequestPublishChallenge(context.Background(), systemId)
+	return resp.Challenge, err
+}
 
-	resp, err := httpClient.Do(req)
+// RequestPublishChallenge also negotiates optional binary updates. A first
+// registration still needs the challenge from the SystemNotFound response.
+func RequestPublishChallenge(ctx context.Context, systemID string) (ChallengeResponse, error) {
+	var result ChallengeResponse
+	if !validUploadID(systemID, 128) {
+		return result, errors.New("invalid system ID")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, BaseURL+"/systems/"+systemID+"/challenge", nil)
 	if err != nil {
-		return "", err
+		return result, err
+	}
+	resp, err := releaseClient(10 * time.Second).Do(req)
+	if err != nil {
+		return result, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == 404 {
-		var challengeResp ChallengeResponse
-		json.NewDecoder(resp.Body).Decode(&challengeResp)
-		return challengeResp.Challenge, ErrSystemNotFound
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return result, fmt.Errorf("failed to fetch challenge, status code %d", resp.StatusCode)
 	}
-
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("failed to fetch challenge, status code %d", resp.StatusCode)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return result, err
 	}
-
-	var challengeResp ChallengeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&challengeResp); err != nil {
-		return "", err
+	if result.Challenge == "" {
+		return result, errors.New("missing publisher challenge")
 	}
-
-	if !challengeResp.Success {
-		return "", fmt.Errorf("API rejected challenge request")
+	if resp.StatusCode == http.StatusNotFound && result.Error == "SystemNotFound" {
+		result.DeltaBase = nil
+		return result, ErrSystemNotFound
 	}
-
-	return challengeResp.Challenge, nil
+	if !result.Success || resp.StatusCode != http.StatusOK {
+		return result, errors.New("API rejected challenge request")
+	}
+	return result, nil
 }
 
 type SystemRegistrationData struct {
@@ -198,83 +211,6 @@ type SystemRegistrationData struct {
 	MinimumCoreVersion string
 	SourcePaths        []string
 	ContentPaths       []string
-}
-
-func PublishSystem(systemId, version, changelog, signature, checksum, payloadPath, minimumCoreVersion string, regData *SystemRegistrationData, sourcePaths []string, contentPaths []string) error {
-	// 1. Post metadata to get Upload URL
-	reqBody := PublishRequest{
-		Version:            version,
-		Changelog:          changelog,
-		Signature:          signature,
-		Checksum:           checksum,
-		MinimumCoreVersion: minimumCoreVersion,
-		SourcePaths:        sourcePaths,
-		ContentPaths:       contentPaths,
-	}
-
-	if regData != nil {
-		reqBody.TargetPluginName = regData.TargetPluginName
-		reqBody.DisplayName = regData.DisplayName
-		reqBody.Description = regData.Description
-		reqBody.IsCoreSystem = &regData.IsCoreSystem
-		if regData.MinimumCoreVersion != "" {
-			reqBody.MinimumCoreVersion = regData.MinimumCoreVersion
-		}
-	}
-	jsonData, _ := json.Marshal(reqBody)
-
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/systems/%s/publish", BaseURL, systemId), bytes.NewBuffer(jsonData))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("API error: status code %d", resp.StatusCode)
-	}
-
-	var pubResp PublishResponse
-	if err := json.NewDecoder(resp.Body).Decode(&pubResp); err != nil {
-		return err
-	}
-
-	if !pubResp.Success || pubResp.UploadUrl == "" {
-		return errors.New("failed to retrieve S3 upload URL")
-	}
-
-	// 2. Upload zip payload directly to S3
-	file, err := os.Open(payloadPath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	fileStat, _ := file.Stat()
-	putReq, err := http.NewRequest("PUT", pubResp.UploadUrl, file)
-	if err != nil {
-		return err
-	}
-	putReq.ContentLength = fileStat.Size()
-	putReq.Header.Set("Content-Type", "application/zip")
-
-	s3Resp, err := s3UploadClient.Do(putReq)
-	if err != nil {
-		return err
-	}
-	defer s3Resp.Body.Close()
-
-	if s3Resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(s3Resp.Body)
-		return fmt.Errorf("S3 upload failed: %d - %s", s3Resp.StatusCode, string(body))
-	}
-
-	return nil
 }
 
 func PromoteSystemVersion(systemId, version, signature string) error {

@@ -3,9 +3,6 @@
 package ui
 
 import (
-	"crypto/sha256"
-
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -38,6 +35,25 @@ type SystemManifest struct {
 	PayloadPaths []string `json:"PayloadPaths"`
 }
 
+// On initial registration the catalog needs the owning plugin's relative paths
+// to distinguish an installable system from a whole-plugin update.
+func packRegistrationPaths(paths []string) (source, content []string) {
+	for _, path := range paths {
+		path = filepath.ToSlash(filepath.Clean(strings.ReplaceAll(path, "\\", "/")))
+		if !filepath.IsLocal(path) {
+			continue
+		}
+		root, _, _ := strings.Cut(path, "/")
+		switch strings.ToLower(root) {
+		case "source":
+			source = append(source, path)
+		case "content":
+			content = append(content, path)
+		}
+	}
+	return source, content
+}
+
 func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, ...any), openPrepare func()) fyne.CanvasObject {
 	var loadedManifest *SystemManifest
 
@@ -49,7 +65,17 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	pluginManifestNameLbl := newGTValueLabel("-")
 
 	changelogEntry := widget.NewEntry()
-	changelogEntry.SetPlaceHolder("e.g. https://github.com/user/repo/releases/tag/v1.0.0")
+	changelogEntry.SetPlaceHolder("https://example.com/releases/v1.0")
+
+	const automaticHint = "Patches are automatic when they save over 10% against the cached ZIP."
+	uploadHint := releaseText(automaticHint)
+	forceFull := widget.NewCheck("Force full ZIP", func(checked bool) {
+		if checked {
+			uploadHint.SetText("Upload the entire archive as the new base for future patches.")
+		} else {
+			uploadHint.SetText(automaticHint)
+		}
+	})
 
 	var publishBtn, offlinePublishBtn *accentButton
 	installerType := "Source"
@@ -238,6 +264,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	publishBtn = newAccentButton("Sign and publish", accentInstall, func() {
 		publishMode, versions, loadedManifest := publishMode, append([]versionEntry(nil), versions...), loadedManifest
 		sourceDir := installerPathEntry.Text
+		fullOnly := forceFull.Checked
 		sysVer := sysVerEntry.Text
 		if publishMode == "Plugin Update" {
 			sysVer = pluginSysVerEntry.Text
@@ -257,6 +284,10 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		runPublish := func() {
 			session := g.publisherContext
 			if session == nil || session.Err() != nil {
+				return
+			}
+			if !filepath.IsLocal(sysID) || filepath.Base(sysID) != sysID || strings.ContainsAny(sysID, "/\\") {
+				g.showAnimatedDialog("Error", "Invalid system ID.", true)
 				return
 			}
 			notes := changelogEntry.Text
@@ -292,92 +323,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 			}
 
 			go func() {
-				zipPath := filepath.Join(os.TempDir(), sysID+"-payload.zip")
-				// 1. Fetch Challenge
-				updateStatus("1. Fetching cryptographic challenge from API...")
-				challenge, err := api.GetPublishChallenge(sysID)
-
-				var regData *api.SystemRegistrationData
-				if err != nil {
-					if err == api.ErrSystemNotFound {
-						regChan := make(chan *api.SystemRegistrationData, 1)
-						fyne.Do(func() {
-							if session.Err() != nil {
-								return
-							}
-							if progress != nil {
-								progress.Hide()
-							}
-							targetPluginEntry := widget.NewEntry()
-							targetPluginEntry.SetText(sysID)
-							displayNameEntry := widget.NewEntry()
-							displayNameEntry.SetText(sysName)
-							descEntry := widget.NewMultiLineEntry()
-							descEntry.SetText(sysDesc)
-							isCoreCheck := widget.NewCheck("Is Core System?", nil)
-
-							formItems := []*widget.FormItem{
-								widget.NewFormItem("Target Plugin", targetPluginEntry),
-								widget.NewFormItem("Display Name", displayNameEntry),
-								widget.NewFormItem("Description", descEntry),
-							}
-							if publishMode == "Pack Update" {
-								formItems = append(formItems, widget.NewFormItem("", isCoreCheck))
-							}
-
-							dialog.ShowForm("System Not Found - Register as new Pack?", "Register", "Cancel", formItems, func(b bool) {
-								if b {
-									regChan <- &api.SystemRegistrationData{
-										TargetPluginName: targetPluginEntry.Text,
-										DisplayName:      displayNameEntry.Text,
-										Description:      descEntry.Text,
-										IsCoreSystem:     publishMode == "Pack Update" && isCoreCheck.Checked,
-									}
-								} else {
-									regChan <- nil
-								}
-							}, win)
-						})
-
-						select {
-						case regData = <-regChan:
-						case <-session.Done():
-						}
-						if regData == nil {
-							fyne.Do(func() {
-								appendStatus("Publish cancelled (registration aborted).")
-								publishBtn.SetRunning(false)
-								publishBtn.SetEnabled(true)
-							})
-							return
-						}
-
-						fyne.Do(func() {
-							if progress != nil && session.Err() == nil {
-								progress.Show()
-							}
-						})
-						// The challenge fetched from the first call is already valid and will be signed.
-					} else {
-						fyne.Do(func() {
-							if progress != nil {
-								progress.Hide()
-							}
-							appendStatus("Failed to fetch challenge: %v", err)
-							publishBtn.SetRunning(false)
-							publishBtn.SetEnabled(true)
-						})
-						return
-					}
-				}
-				fyne.Do(func() {
-					if progBar != nil {
-						progBar.SetValue(1)
-					}
-				})
-
-				// 2. Build hybrid pack and zip
-				updateStatus("2. Building hybrid packs and zipping...")
+				updateStatus("1. Building the update ZIP…")
 
 				tempDir, err := os.MkdirTemp("", "gorgeous-online-*")
 				if err != nil {
@@ -396,11 +342,9 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 				packsDir := filepath.Join(tempDir, "packs")
 				os.MkdirAll(packsDir, 0755)
 
-				var payloadChecksum string
+				zipPath := filepath.Join(tempDir, "payload.zip")
 
 				if publishMode == "Installer Update" {
-					updateStatus("2. Zipping installer payload...")
-
 					// Read srcDir synchronously — installerPathEntry already holds
 					// the absolute path after the rebuild step patched it.
 					srcDir := sourceDir
@@ -447,12 +391,6 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 							publishBtn.SetEnabled(true)
 						})
 						return
-					}
-
-					// Compute hash of the zip payload for the checksum
-					if zipBytes, err := os.ReadFile(zipPath); err == nil {
-						h := sha256.Sum256(zipBytes)
-						payloadChecksum = hex.EncodeToString(h[:])
 					}
 				} else {
 					// PLUGIN OR PACK UPDATE MODE
@@ -614,15 +552,95 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 						})
 						return
 					}
-					fyne.Do(func() {
-						if progBar != nil {
-							progBar.SetValue(2)
-						}
-					})
 				}
+				fyne.Do(func() { progBar.SetValue(1) })
+
+				// The challenge has a short lifetime. Ask only after ZIP creation.
+				updateStatus("2. Requesting the publishing challenge and update base…")
+				challenge, err := api.RequestPublishChallenge(session, sysID)
+
+				var regData *api.SystemRegistrationData
+				if err != nil {
+					if err == api.ErrSystemNotFound {
+						regChan := make(chan *api.SystemRegistrationData, 1)
+						fyne.Do(func() {
+							if session.Err() != nil {
+								return
+							}
+							if progress != nil {
+								progress.Hide()
+							}
+							targetPluginEntry := widget.NewEntry()
+							targetPluginEntry.SetText(sysID)
+							displayNameEntry := widget.NewEntry()
+							displayNameEntry.SetText(sysName)
+							descEntry := widget.NewMultiLineEntry()
+							descEntry.SetText(sysDesc)
+							isCoreCheck := widget.NewCheck("Is Core System?", nil)
+							var sourcePaths, contentPaths []string
+
+							formItems := []*widget.FormItem{
+								widget.NewFormItem("Target Plugin", targetPluginEntry),
+								widget.NewFormItem("Display Name", displayNameEntry),
+								widget.NewFormItem("Description", descEntry),
+							}
+							if publishMode == "Pack Update" {
+								isCoreCheck.SetChecked(loadedManifest.IsCoreSystem)
+								sourcePaths, contentPaths = packRegistrationPaths(loadedManifest.PayloadPaths)
+								formItems = append(formItems, widget.NewFormItem("", isCoreCheck))
+							}
+
+							dialog.ShowForm("System Not Found - Register as new Pack?", "Register", "Cancel", formItems, func(b bool) {
+								if b {
+									regChan <- &api.SystemRegistrationData{
+										TargetPluginName: targetPluginEntry.Text,
+										DisplayName:      displayNameEntry.Text,
+										Description:      descEntry.Text,
+										IsCoreSystem:     publishMode == "Pack Update" && isCoreCheck.Checked,
+										SourcePaths:      sourcePaths,
+										ContentPaths:     contentPaths,
+									}
+								} else {
+									regChan <- nil
+								}
+							}, win)
+						})
+
+						select {
+						case regData = <-regChan:
+						case <-session.Done():
+						}
+						if regData == nil {
+							fyne.Do(func() {
+								appendStatus("Publish cancelled (registration aborted).")
+								publishBtn.SetRunning(false)
+								publishBtn.SetEnabled(true)
+							})
+							return
+						}
+
+						fyne.Do(func() {
+							if progress != nil && session.Err() == nil {
+								progress.Show()
+							}
+						})
+						// The challenge fetched from the first call is already valid and will be signed.
+					} else {
+						fyne.Do(func() {
+							if progress != nil {
+								progress.Hide()
+							}
+							appendStatus("Failed to fetch challenge: %v", err)
+							publishBtn.SetRunning(false)
+							publishBtn.SetEnabled(true)
+						})
+						return
+					}
+				}
+				fyne.Do(func() { progBar.SetValue(2) })
 
 				updateStatus("3. Signing challenge with YubiKey (PIV)…")
-				signature, err := g.performPIVSign(win, challenge, appendStatus, nil)
+				signature, err := g.performPIVSign(win, challenge.Challenge, appendStatus, nil)
 				if err != nil {
 					fyne.Do(func() {
 						progress.Hide()
@@ -646,15 +664,36 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 					minCoreVer = FindMinimumCoreVersion(versions[0].sourcePath)
 				}
 
-				// 4. Upload
-				updateStatus("4. Uploading payload and changelog to API...")
-				err = api.PublishSystem(sysID, sysVer, notes, signature, payloadChecksum, zipPath, minCoreVer, regData, nil, nil)
+				updateStatus("4. Checking the ZIP and preparing the upload…")
+				request := api.PublishRequest{
+					Version: sysVer, Changelog: notes, Signature: signature,
+					MinimumCoreVersion: minCoreVer,
+				}
+				if regData != nil {
+					request.TargetPluginName = regData.TargetPluginName
+					request.DisplayName = regData.DisplayName
+					request.Description = regData.Description
+					request.IsCoreSystem = &regData.IsCoreSystem
+					request.SourcePaths = regData.SourcePaths
+					request.ContentPaths = regData.ContentPaths
+					if regData.MinimumCoreVersion != "" {
+						request.MinimumCoreVersion = regData.MinimumCoreVersion
+					}
+				}
+				base := challenge.DeltaBase
+				if fullOnly {
+					base = nil
+				}
+				summary, err := api.PublishSystem(session, sysID, request, zipPath, base, updateStatus)
 				if err != nil {
 					fyne.Do(func() {
 						if progress != nil {
 							progress.Hide()
 						}
 						appendStatus("API upload failed: %v", err)
+						if session.Err() == nil {
+							g.showAnimatedDialog("Publish interrupted", err.Error(), true)
+						}
 						publishBtn.SetRunning(false)
 						publishBtn.SetEnabled(true)
 					})
@@ -673,8 +712,8 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 					publishBtn.SetRunning(false)
 					publishBtn.SetEnabled(true)
 					changelogEntry.SetText("")
-					appendStatus("Successfully published %s", sysName)
-					g.showAnimatedDialog("Published", "Release published successfully.", false)
+					appendStatus("Published %s · %s", sysName, summary)
+					g.showAnimatedDialog("Published", sysName+" "+sysVer+"\n"+summary, false)
 				})
 			}()
 		}
@@ -804,7 +843,9 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	source := container.NewVScroll(container.NewVBox(mode, inputs))
 	actions := container.NewVScroll(container.NewVBox(
 		releaseSection("Local package", container.NewVBox(releaseText("Build offline installers and archives. Use Deliver files to upload a finished package."), offlinePublishBtn)),
-		releaseSection("Publish an update", container.NewVBox(releaseText("Register a version with the update service. Include release notes and sign the request with your YubiKey."), newGTLabel("Release notes URL"), changelogEntry, publishBtn))))
+		releaseSection("Publish an update", container.NewVBox(
+			newGTLabel("Release notes URL"), changelogEntry,
+			forceFull, uploadHint, publishBtn))))
 	updates := container.NewHSplit(source, actions)
 	updates.Offset = .58
 	var tabs *container.AppTabs

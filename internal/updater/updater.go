@@ -5,9 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"gorgeous-installer/internal/safepath"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +14,7 @@ import (
 	"strings"
 
 	"gorgeous-installer/internal/api"
+	"gorgeous-installer/internal/safepath"
 	"gorgeous-installer/internal/settings"
 )
 
@@ -120,31 +119,14 @@ func PerformUpdate(binPath string, installedNatively bool) error {
 		return err
 	}
 
-	// Unique private files avoid clobbering another update or following a planted fixed-name symlink.
-	out, err := os.CreateTemp("", "gorgeous-installer-update-*.zip")
+	stage, err := os.MkdirTemp("", "gorgeous-installer-update-*")
 	if err != nil {
 		return err
 	}
-	zipPath := out.Name()
-	defer os.Remove(zipPath)
-	defer out.Close()
-	httpResp, err := http.Get(resp.DownloadUrl)
+	defer os.RemoveAll(stage)
+	zipPath, err := fetchUpdate(stage, updateType, resp)
 	if err != nil {
 		return err
-	}
-	defer httpResp.Body.Close()
-	if httpResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to download update: %s", httpResp.Status)
-	}
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, hasher), httpResp.Body); err != nil {
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), resp.ChecksumSha256) {
-		return fmt.Errorf("update SHA-256 mismatch")
 	}
 
 	if installedNatively {

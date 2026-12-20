@@ -8,14 +8,27 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 	"gorgeous-installer/internal/publishing"
 )
+
+func TestPublisherRegistrationPaths(t *testing.T) {
+	source, content := packRegistrationPaths([]string{
+		"Source/Module/GeneralSystem", `Content\Systems\Test`, "./Source/Other",
+		"../Content/Escaped", "Content/../../outside", "Other/ignored",
+	})
+	if !slices.Equal(source, []string{"Source/Module/GeneralSystem", "Source/Other"}) ||
+		!slices.Equal(content, []string{"Content/Systems/Test"}) {
+		t.Fatalf("unexpected catalog paths: %v, %v", source, content)
+	}
+}
 
 func TestPublisherDestinationsAreLocalAndBindSidecars(t *testing.T) {
 	t.Setenv("GORGEOUS_OFFLINE", "1")
@@ -75,6 +88,28 @@ func TestPublisherDashboardLoadsPreparedProfileOffline(t *testing.T) {
 	defer win.Close()
 	g := &GUIApp{win: win}
 	publisher := g.buildPublisherPanel(win, func(string, ...any) {}, func() {})
+	sections := prepareControls[*container.AppTabs](publisher)[0]
+	sections.SelectIndex(1)
+	updates := prepareControls[*container.AppTabs](sections.Selected().Content)[0]
+	updates.SelectIndex(1)
+	split := prepareControls[*container.Split](updates.Selected().Content)[0]
+	controls := prepareControls[*widget.Check](split.Trailing)
+	if len(controls) != 1 || controls[0].Text != "Force full ZIP" || controls[0].Checked {
+		t.Fatal("source publication should choose binary patches automatically")
+	}
+	for _, forced := range []bool{true, false} {
+		controls[0].SetChecked(forced)
+		matched := false
+		for _, label := range prepareControls[*widget.Label](split.Trailing) {
+			if forced && strings.Contains(label.Text, "new base") ||
+				!forced && strings.Contains(label.Text, "automatic") && strings.Contains(label.Text, "10%") {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("upload hint should match the full ZIP override (%t)", forced)
+		}
+	}
 	prepare := (&preparePanel{win: win, onRelease: g.linkPreparedProfile}).view()
 	if g.deliveryProfile.Text != filepath.Join(dir, c.Output, "release.json") || g.deliveryFields.plugin.Text != c.Slug ||
 		g.registrationProfile.Text != g.deliveryProfile.Text || g.registrationFields.plugin.Text != c.Slug || g.registryFields.plugin.Text != c.Slug {
