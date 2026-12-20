@@ -11,8 +11,9 @@ import (
 
 // GUIApp represents the GUI wrapper when CGO is disabled.
 type GUIApp struct {
-	config      *config.Config
-	ProjectPath string
+	config             *config.Config
+	ProjectPath        string
+	IntegrationArchive string
 }
 
 // NewGUIApp creates a new GUI app instance.

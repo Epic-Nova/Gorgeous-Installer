@@ -62,7 +62,9 @@ func compareDigits(a, b string) int {
 	}
 	return strings.Compare(a, b)
 }
-func compareReleaseVersions(a, b string) (int, bool) {
+
+// CompareReleaseVersions orders numbered Gorgeous releases, including prerelease suffixes.
+func CompareReleaseVersions(a, b string) (int, bool) {
 	left, ok := parseReleaseVersion(a)
 	if !ok {
 		return 0, false

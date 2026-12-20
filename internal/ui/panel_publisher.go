@@ -3,10 +3,8 @@
 package ui
 
 import (
-	"crypto"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
+
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,11 +13,9 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"time"
-
-	"github.com/go-piv/piv-go/piv"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
@@ -28,11 +24,12 @@ import (
 
 	"gorgeous-installer/internal/api"
 	"gorgeous-installer/internal/config"
-	"gorgeous-installer/internal/settings"
+	"gorgeous-installer/internal/integrationpack"
 )
 
 // SystemManifest represents the JSON manifest required for GT ecosystem packs.
 type SystemManifest struct {
+	PackType     string   `json:"PackType"`
 	ID           string   `json:"SystemId"`
 	Version      string   `json:"Version"`
 	Name         string   `json:"Name"`
@@ -41,12 +38,7 @@ type SystemManifest struct {
 	PayloadPaths []string `json:"PayloadPaths"`
 }
 
-func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, ...any)) fyne.CanvasObject {
-	_, err := settings.LoadSettings()
-	if err != nil {
-		appendStatus("Warning: failed to load settings for publisher: %v", err)
-	}
-
+func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, ...any), openPrepare func()) fyne.CanvasObject {
 	var loadedManifest *SystemManifest
 
 	var versions []versionEntry
@@ -62,71 +54,46 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	var publishBtn, offlinePublishBtn *accentButton
 	installerType := "Source"
 
-	// History List (Mock for now, will connect to API)
-	historyList := container.NewVBox(
-		newGTLabel("Fetching release history..."),
-	)
-
-	refreshHistory := func(id string) {
-		historyList.Objects = []fyne.CanvasObject{
-			newGTLabel("History for " + id + ":"),
-			newGTCard("REPLACE_ME_WITH_DATA", "Published 2 days ago", newGTLabel("- Added new UI features")),
-			newGTCard("REPLACE_ME_WITH_DATA", "Published 2 weeks ago", newGTLabel("- Initial release")),
-		}
-		historyList.Refresh()
-	}
-
 	packEntriesBox := container.NewVBox()
 	pluginEntriesBox := container.NewVBox()
 
 	var updateList func()
 	updateList = func() {
-		packEntriesBox.Objects = nil
-		pluginEntriesBox.Objects = nil
+		packEntriesBox.RemoveAll()
+		pluginEntriesBox.RemoveAll()
 		for i, v := range versions {
-			idx := i
-			lbl := widget.NewLabel(fmt.Sprintf("UE %s -> %s", v.ueVer, filepath.Base(v.sourcePath)))
-			delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				versions = append(versions[:idx], versions[idx+1:]...)
-				updateList()
-				if len(versions) == 0 {
-					loadedManifest = nil
-					setCanvasText(packManifestIDLbl, "-")
-					setCanvasText(packManifestNameLbl, "-")
-					setCanvasText(pluginManifestIDLbl, "-")
-					setCanvasText(pluginManifestNameLbl, "-")
-					if publishBtn != nil {
+			entry := func() fyne.CanvasObject {
+				lbl := releaseText(v.sourcePath)
+				del := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+					versions = append(versions[:i], versions[i+1:]...)
+					if len(versions) == 0 {
+						loadedManifest = nil
+						for _, label := range []*canvas.Text{packManifestIDLbl, packManifestNameLbl, pluginManifestIDLbl, pluginManifestNameLbl} {
+							setCanvasText(label, "–")
+						}
 						publishBtn.SetEnabled(false)
-					}
-					if offlinePublishBtn != nil {
 						offlinePublishBtn.SetEnabled(false)
 					}
-				}
-			})
-			packEntriesBox.Add(container.NewHBox(lbl, layout.NewSpacer(), delBtn))
-
-			lblPlugin := widget.NewLabel(fmt.Sprintf("UE %s -> %s", v.ueVer, filepath.Base(v.sourcePath)))
-			delBtnPlugin := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				versions = append(versions[:idx], versions[idx+1:]...)
-				updateList()
-				if len(versions) == 0 {
-					loadedManifest = nil
-					setCanvasText(packManifestIDLbl, "-")
-					setCanvasText(packManifestNameLbl, "-")
-					setCanvasText(pluginManifestIDLbl, "-")
-					setCanvasText(pluginManifestNameLbl, "-")
-					if publishBtn != nil {
-						publishBtn.SetEnabled(false)
-					}
-					if offlinePublishBtn != nil {
-						offlinePublishBtn.SetEnabled(false)
-					}
-				}
-			})
-			pluginEntriesBox.Add(container.NewHBox(lblPlugin, layout.NewSpacer(), delBtnPlugin))
+					updateList()
+				})
+				return container.NewBorder(nil, nil, newGTValueLabel("UE "+v.ueVer), del, lbl)
+			}
+			packEntriesBox.Add(entry())
+			pluginEntriesBox.Add(entry())
 		}
-		packEntriesBox.Refresh()
-		pluginEntriesBox.Refresh()
+	}
+	acceptSource := func(id, version string) bool {
+		if loadedManifest != nil && !strings.EqualFold(loadedManifest.ID, id) {
+			dialog.ShowError(fmt.Errorf("all sources must belong to %s", loadedManifest.ID), win)
+			return false
+		}
+		for _, source := range versions {
+			if strings.EqualFold(source.ueVer, version) {
+				dialog.ShowError(fmt.Errorf("UE %s already has a source", version), win)
+				return false
+			}
+		}
+		return true
 	}
 
 	ueVerEntry := widget.NewEntry()
@@ -147,14 +114,6 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	pluginPathEntry := widget.NewEntry()
 	pluginPathEntry.SetPlaceHolder("Path to Plugin Folder...")
 
-	pluginPathBrowseBtn := widget.NewButton("Browse", func() {
-		dialog.ShowFolderOpen(func(lu fyne.ListableURI, err error) {
-			if lu != nil {
-				pluginPathEntry.SetText(normalizeURIPath(lu))
-			}
-		}, win)
-	})
-
 	infoBtn := widget.NewButtonWithIcon("", theme.InfoIcon(), func() {
 		dialog.ShowInformation("Version Info", "Enter a specific Unreal Engine version (e.g. '5.4') or 'Universal' to skip engine version matching for plugins that natively support multiple versions.", win)
 	})
@@ -172,6 +131,9 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 			return
 		}
 
+		if !acceptSource(pluginID, pluginUeVerEntry.Text) {
+			return
+		}
 		if loadedManifest == nil {
 			loadedManifest = &SystemManifest{
 				ID:   pluginID,
@@ -184,7 +146,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 			if pluginSysVerEntry.Text == "" {
 				pluginSysVerEntry.SetText(versionName)
 			}
-			refreshHistory(pluginID)
+
 			if publishBtn != nil {
 				publishBtn.SetEnabled(true)
 			}
@@ -207,14 +169,6 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	pathEntry := widget.NewEntry()
 	pathEntry.SetPlaceHolder("Path to System Folder...")
 
-	pathBrowseBtn := widget.NewButton("Browse", func() {
-		dialog.ShowFolderOpen(func(lu fyne.ListableURI, err error) {
-			if lu != nil {
-				pathEntry.SetText(normalizeURIPath(lu))
-			}
-		}, win)
-	})
-
 	addBtn := widget.NewButtonWithIcon("Add", theme.ContentAddIcon(), func() {
 		if ueVerEntry.Text == "" || pathEntry.Text == "" {
 			return
@@ -236,6 +190,9 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 			return
 		}
 
+		if !acceptSource(localM.ID, ueVerEntry.Text) {
+			return
+		}
 		if loadedManifest == nil {
 			loadedManifest = &localM
 			setCanvasText(packManifestIDLbl, localM.ID)
@@ -245,7 +202,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 			if sysVerEntry.Text == "" {
 				sysVerEntry.SetText(localM.Version)
 			}
-			refreshHistory(localM.ID)
+
 			if publishBtn != nil {
 				publishBtn.SetEnabled(true)
 			}
@@ -263,15 +220,6 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		updateList()
 	})
 
-	inputRow := container.NewVBox(
-		container.NewHBox(
-			widget.NewLabel("UE Ver:"), container.NewGridWrap(fyne.NewSize(70, 35), ueVerEntry),
-			widget.NewLabel("Path:"), container.NewGridWrap(fyne.NewSize(200, 35), pathEntry), pathBrowseBtn,
-			layout.NewSpacer(),
-			addBtn,
-		),
-	)
-
 	var publishMode string = "Pack Update"
 
 	installerPathEntry := widget.NewEntry()
@@ -287,7 +235,22 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 	}
 	installerPathEntry.SetText(installerPath)
 
-	publishBtn = newAccentButton("Sign & Publish", accentUpdate, func() {
+	publishBtn = newAccentButton("Sign and publish", accentInstall, func() {
+		publishMode, versions, loadedManifest := publishMode, append([]versionEntry(nil), versions...), loadedManifest
+		sourceDir := installerPathEntry.Text
+		sysVer := sysVerEntry.Text
+		if publishMode == "Plugin Update" {
+			sysVer = pluginSysVerEntry.Text
+		} else if publishMode == "Installer Update" {
+			sysVer = installerSysVerEntry.Text
+		}
+		if sysVer != "" && !strings.HasPrefix(sysVer, "v") {
+			sysVer = "v" + sysVer
+		}
+		if sysVer == "" {
+			dialog.ShowError(fmt.Errorf("enter a release version"), win)
+			return
+		}
 		var sysID, sysName, sysDesc string
 		isInstallerBinary := false
 
@@ -430,7 +393,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 
 					// Read srcDir synchronously — installerPathEntry already holds
 					// the absolute path after the rebuild step patched it.
-					srcDir := installerPathEntry.Text
+					srcDir := sourceDir
 					if srcDir == "" {
 						srcDir = "."
 					}
@@ -577,7 +540,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 									if b, err := os.ReadFile(p); err == nil {
 										var m SystemManifest
 										if json.Unmarshal(b, &m) == nil {
-											if m.IsCoreSystem {
+											if m.IsCoreSystem || m.PackType == integrationpack.Kind {
 												exclusions = append(exclusions, m.PayloadPaths...)
 											}
 										}
@@ -648,147 +611,23 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 					})
 				}
 
-				// Prompt for PIN in Fyne GUI
-				pinChan := make(chan string)
-				fyne.Do(func() {
-					entry := widget.NewPasswordEntry()
-					dialog.ShowCustomConfirm("YubiKey PIN Required", "Sign", "Cancel", entry, func(b bool) {
-						if b {
-							pinChan <- entry.Text
-						} else {
-							pinChan <- ""
-						}
-					}, win)
-				})
-
-				pin := <-pinChan
-				if pin == "" {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("Publish cancelled (no PIN provided).")
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				// 3. Sign using Native PIV Applet
-				updateStatus("3. Signing challenge with YubiKey (PIV)...")
-
-				cards, err := piv.Cards()
-				if err != nil || len(cards) == 0 {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Error: No smart cards found (%v)", err)
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				var yk *piv.YubiKey
-				var ykErr error
-				for i := 0; i < 3; i++ {
-					yk, ykErr = piv.Open(cards[0])
-					if ykErr == nil {
-						break
-					}
-					time.Sleep(1 * time.Second)
-				}
-				err = ykErr
-
+				updateStatus("3. Signing challenge with YubiKey (PIV)…")
+				signature, err := g.performPIVSign(win, challenge, appendStatus, nil)
 				if err != nil {
 					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Error: Failed to open YubiKey (%v). Check the smart-card service and close conflicting card sessions before retrying.", err)
+						progress.Hide()
 						publishBtn.SetRunning(false)
 						publishBtn.SetEnabled(true)
+						dialog.ShowError(err, win)
 					})
 					return
 				}
-				// YubiKey will be closed explicitly after the goroutine
-				defer yk.Close()
-
-				// Load the certificate for Slot 9C
-				cert, err := yk.Certificate(piv.SlotSignature)
-				if err != nil {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Error: Failed to read certificate from Slot 9C (%v)", err)
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				// Access the private key securely
-				priv, err := yk.PrivateKey(piv.SlotSignature, cert.PublicKey, piv.KeyAuth{PIN: pin})
-				if err != nil {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Error: Authentication failed (wrong PIN?) - %v", err)
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				// Hash the challenge and sign it
-				hash := sha256.Sum256([]byte(challenge))
-				signer, ok := priv.(crypto.Signer)
-				if !ok {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Error: Key is not a valid signer")
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				sig, err := signer.Sign(rand.Reader, hash[:], crypto.SHA256)
-
-				if err != nil {
-					fyne.Do(func() {
-						if progress != nil {
-							progress.Hide()
-						}
-						appendStatus("PIV Sign failed: %v", err)
-						publishBtn.SetRunning(false)
-						publishBtn.SetEnabled(true)
-					})
-					return
-				}
-
-				signature := base64.StdEncoding.EncodeToString(sig)
 				updateStatus("PIV Signature acquired successfully.")
 				fyne.Do(func() {
 					if progBar != nil {
 						progBar.SetValue(3)
 					}
 				})
-
-				sysVer := sysVerEntry.Text
-				if publishMode == "Installer Update" {
-					sysVer = installerSysVerEntry.Text
-				} else if publishMode == "Plugin Update" {
-					sysVer = pluginSysVerEntry.Text
-				}
-				if sysVer != "" && !strings.HasPrefix(sysVer, "v") {
-					sysVer = "v" + sysVer
-				}
 
 				var minCoreVer string
 				if publishMode == "Plugin Update" && len(versions) > 0 {
@@ -850,15 +689,19 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		if loadedManifest == nil {
 			return
 		}
+		if loadedManifest.PackType == integrationpack.Kind {
+			g.showAnimatedDialog("Integration Pack", "Export the integration pack locally, then choose Integration pack under Deliver files.", false)
+			return
+		}
 		sysID = loadedManifest.ID
 		sysName = loadedManifest.Name
 		sysDesc = loadedManifest.Description
 		runPublish()
 	})
 	publishBtn.SetEnabled(false)
-	publishBtn.SetEnabled(false)
 
-	offlinePublishBtn = newAccentButton("Offline Publish", accentUpdate, func() {
+	offlinePublishBtn = newAccentButton("Export locally", gtBg4, func() {
+		publishMode, versions := publishMode, append([]versionEntry(nil), versions...)
 		sysVer := sysVerEntry.Text
 		var manifestToPass *SystemManifest = loadedManifest
 
@@ -895,186 +738,73 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		}
 		g.showOfflinePublisherDialog(win, publishMode, manifestToPass, versions, installerPathEntry.Text, sysVer, appendStatus)
 	})
-	offlinePublishBtn.SetEnabled(true)
-
-	installerType = "Source"
-	installerTypeSelector := widget.NewRadioGroup([]string{"Source", "Binary"}, func(s string) {
-		installerType = s
-	})
+	offlinePublishBtn.SetEnabled(false)
+	installerTypeSelector := widget.NewRadioGroup([]string{"Source", "Binary"}, func(s string) { installerType = s })
 	installerTypeSelector.Horizontal = true
 	installerTypeSelector.SetSelected("Source")
+	installerSection := releaseSection("Installer update", container.New(layout.NewFormLayout(),
+		newGTLabel("Payload"), installerTypeSelector,
+		newGTLabel("Source"), releasePath(win, installerPathEntry),
+		newGTLabel("Version"), installerSysVerEntry))
 
-	installerSection := newGTCard("Installer Source", "Select the root directory of the Gorgeous Installer codebase",
-		container.NewVBox(
-			container.NewHBox(widget.NewLabel("Payload Type:"), installerTypeSelector),
-			container.NewHBox(widget.NewLabel("Source Dir:"), container.NewGridWrap(fyne.NewSize(200, 35), installerPathEntry), widget.NewButton("Browse", func() {
-				dialog.ShowFolderOpen(func(lu fyne.ListableURI, err error) {
-					if lu != nil {
-						installerPathEntry.SetText(normalizeURIPath(lu))
-					}
-				}, win)
-			})),
-			container.NewHBox(widget.NewLabel("System Version:"), newGTLabel("v"), container.NewGridWrap(fyne.NewSize(120, 35), installerSysVerEntry)),
-		),
-	)
-	installerSection.Hide()
-
-	infoSection := newGTCard("Source Definition", "Map Engine versions to their System folders",
-		container.NewVBox(
-			container.NewHBox(newGTLabel("System ID:"), packManifestIDLbl, layout.NewSpacer(), newGTLabel("Name:"), packManifestNameLbl),
-			container.NewHBox(newGTLabel("System Version:"), newGTLabel("v"), container.NewGridWrap(fyne.NewSize(120, 35), sysVerEntry)),
-			widget.NewSeparator(),
-			packEntriesBox,
-			inputRow,
-		),
-	)
-
-	manageSection := g.buildManageContentSection(win, appendStatus)
-	manageSection.Hide()
-	exampleSection := g.buildExamplePublisherPanel(win, appendStatus)
-	exampleSection.Hide()
-
-	var changelogSection, pluginInfoSection fyne.CanvasObject
-
-	clearState := func() {
-		versions = nil
-		loadedManifest = nil
-		setCanvasText(packManifestIDLbl, "-")
-		setCanvasText(packManifestNameLbl, "-")
-		setCanvasText(pluginManifestIDLbl, "-")
-		setCanvasText(pluginManifestNameLbl, "-")
-		changelogEntry.SetText("")
-		ueVerEntry.SetText("")
-		sysVerEntry.SetText("")
-		installerSysVerEntry.SetText("")
-		pathEntry.SetText("")
-		pluginUeVerEntry.SetText("")
-		pluginSysVerEntry.SetText("")
-		pluginPathEntry.SetText("")
-		if updateList != nil {
+	// Keep file mapping and release actions in separate columns, so changing
+	// the update type never hides the local-export or signed-publish controls.
+	releaseSource := func(title string, id, name *canvas.Text, version, engine, path *widget.Entry, add *widget.Button, rows *fyne.Container, help fyne.CanvasObject) fyne.CanvasObject {
+		versionRow := container.NewBorder(nil, nil, nil, help, engine)
+		return releaseSection(title, container.NewVBox(
+			container.New(layout.NewFormLayout(),
+				newGTLabel("Identifier"), id,
+				newGTLabel("Name"), name,
+				newGTLabel("Version"), version,
+				newGTLabel("Engine"), versionRow,
+				newGTLabel("Source"), releasePath(win, path)),
+			add, widget.NewSeparator(), rows))
+	}
+	system := releaseSource("System pack", packManifestIDLbl, packManifestNameLbl, sysVerEntry, ueVerEntry, pathEntry, addBtn, packEntriesBox, nil)
+	plugin := releaseSource("Plugin update", pluginManifestIDLbl, pluginManifestNameLbl, pluginSysVerEntry, pluginUeVerEntry, pluginPathEntry, pluginAddBtn, pluginEntriesBox, infoBtn)
+	inputs := container.NewStack()
+	mode := widget.NewSelect([]string{"Pack Update", "Plugin Update", "Installer Update"}, func(s string) {
+		if s != publishMode {
+			loadedManifest = nil
+			versions = nil
+			for _, label := range []*canvas.Text{packManifestIDLbl, packManifestNameLbl, pluginManifestIDLbl, pluginManifestNameLbl} {
+				setCanvasText(label, "–")
+			}
+			for _, e := range []*widget.Entry{changelogEntry, ueVerEntry, sysVerEntry, installerSysVerEntry, pathEntry, pluginUeVerEntry, pluginSysVerEntry, pluginPathEntry} {
+				e.SetText("")
+			}
 			updateList()
 		}
-	}
-
-	modeSelector := widget.NewRadioGroup([]string{"Pack Update", "Installer Update", "Plugin Update", "Manage Content", "Examples"}, func(s string) {
-		if publishMode != s {
-			clearState()
-		}
 		publishMode = s
-		exampleSection.Hide()
-		if s == "Examples" {
-			infoSection.Hide()
-			pluginInfoSection.Hide()
-			installerSection.Hide()
-			changelogSection.Hide()
-			publishBtn.Hide()
-			if offlinePublishBtn != nil {
-				offlinePublishBtn.Hide()
-			}
-			manageSection.Hide()
-			exampleSection.Show()
-		} else if s == "Manage Content" {
-			infoSection.Hide()
-			pluginInfoSection.Hide()
-			installerSection.Hide()
-			changelogSection.Hide()
-			publishBtn.Hide()
-			if offlinePublishBtn != nil {
-				offlinePublishBtn.Hide()
-			}
-			manageSection.Show()
-		} else if s == "Installer Update" {
-			infoSection.Hide()
-			pluginInfoSection.Hide()
-			installerSection.Show()
-			changelogSection.Show()
-			publishBtn.Show()
-			if offlinePublishBtn != nil {
-				offlinePublishBtn.Show()
-			}
-			manageSection.Hide()
-			publishBtn.SetEnabled(true)
-		} else if s == "Plugin Update" {
-			infoSection.Hide()
-			installerSection.Hide()
-			pluginInfoSection.Show()
-			changelogSection.Show()
-			publishBtn.Show()
-			if offlinePublishBtn != nil {
-				offlinePublishBtn.Show()
-			}
-			manageSection.Hide()
-			if loadedManifest == nil {
-				publishBtn.SetEnabled(false)
-			} else {
-				publishBtn.SetEnabled(true)
-			}
-		} else {
-			infoSection.Show()
-			pluginInfoSection.Hide()
-			installerSection.Hide()
-			changelogSection.Show()
-			publishBtn.Show()
-			if offlinePublishBtn != nil {
-				offlinePublishBtn.Show()
-			}
-			manageSection.Hide()
-			if loadedManifest == nil {
-				publishBtn.SetEnabled(false)
-			} else {
-				publishBtn.SetEnabled(true)
-			}
+		panel := system
+		switch s {
+		case "Plugin Update":
+			panel = plugin
+		case "Installer Update":
+			panel = installerSection
 		}
+		inputs.Objects = []fyne.CanvasObject{panel}
+		inputs.Refresh()
+		publishBtn.SetEnabled(s == "Installer Update" || loadedManifest != nil)
+		offlinePublishBtn.SetEnabled(s == "Installer Update" || loadedManifest != nil)
 	})
-	modeSelector.Horizontal = true
-
-	modeSection := newGTCard("Publish Mode", "Select the type of release", container.NewVBox(modeSelector))
-
-	changelogSection = newGTCard("Release Notes URL", "Link to release notes or changelog",
-		container.NewVBox(changelogEntry),
-	)
-
-	pluginInputRow := container.NewVBox(
-		container.NewHBox(
-			widget.NewLabel("UE Ver:"), container.NewGridWrap(fyne.NewSize(70, 35), pluginUeVerEntry), infoBtn,
-			widget.NewLabel("Path:"), container.NewGridWrap(fyne.NewSize(200, 35), pluginPathEntry), pluginPathBrowseBtn,
-			layout.NewSpacer(),
-			pluginAddBtn,
-		),
-	)
-
-	pluginInfoSection = newGTCard("Plugin Definition", "Map Engine versions to Plugin folders",
-		container.NewVBox(
-			container.NewHBox(newGTLabel("System ID:"), pluginManifestIDLbl, layout.NewSpacer(), newGTLabel("Name:"), pluginManifestNameLbl),
-			container.NewHBox(newGTLabel("Plugin Version:"), newGTLabel("v"), container.NewGridWrap(fyne.NewSize(120, 35), pluginSysVerEntry)),
-			widget.NewSeparator(),
-			pluginEntriesBox,
-			pluginInputRow,
-		),
-	)
-	pluginInfoSection.Hide()
-
-	modeSelector.SetSelected("Pack Update")
-
-	leftPanel := container.NewVScroll(container.NewVBox(
-		modeSection,
-		exampleSection,
-		manageSection,
-		installerSection,
-		infoSection,
-		pluginInfoSection,
-		changelogSection,
-		container.NewHBox(layout.NewSpacer(), container.NewGridWrap(fyne.NewSize(150, 50), offlinePublishBtn), container.NewGridWrap(fyne.NewSize(200, 50), publishBtn)),
-	))
-
-	rightPanel := newGTCard("Release History", "Previous versions on the API",
-		container.NewScroll(historyList),
-	)
-
-	split := container.NewHSplit(container.NewPadded(leftPanel), container.NewPadded(rightPanel))
-	split.Offset = 0.65
-
-	return container.NewPadded(split)
+	mode.SetSelected(publishMode)
+	source := container.NewVScroll(container.NewVBox(mode, inputs))
+	actions := container.NewVScroll(container.NewVBox(
+		releaseSection("Local package", container.NewVBox(releaseText("Build offline installers and archives. Use Deliver files to upload a finished package."), offlinePublishBtn)),
+		releaseSection("Publish an update", container.NewVBox(releaseText("Register a version with the update service. Include release notes and sign the request with your YubiKey."), newGTLabel("Release notes URL"), changelogEntry, publishBtn))))
+	updates := container.NewHSplit(source, actions)
+	updates.Offset = .58
+	tabs := container.NewAppTabs(
+		container.NewTabItemWithIcon("Deliver files", theme.UploadIcon(), g.buildDeliveryPanel(win, appendStatus)),
+		container.NewTabItemWithIcon("Updates", theme.ViewRefreshIcon(), container.NewPadded(updates)),
+		container.NewTabItemWithIcon("Example installers", theme.StorageIcon(), container.NewVScroll(g.buildExamplePublisherPanel(win, appendStatus))),
+		container.NewTabItemWithIcon("Manage releases", theme.SettingsIcon(), g.buildManageContentSection(win, appendStatus)))
+	prepare := widget.NewButtonWithIcon("Prepare Plugin for Publishing", theme.DocumentCreateIcon(), openPrepare)
+	header := container.NewBorder(nil, nil, nil, prepare, container.NewHBox(releaseTitle("Publisher"), newGTLabel("YubiKey  ·  PIV")))
+	surface := publisherSurface(container.NewPadded(container.NewBorder(header, nil, nil, nil, tabs)))
+	tabs.OnSelected = func(*container.TabItem) { surface.Refresh() }
+	return surface
 }
 
 // promptVersionAndRebuild asks the user whether to update version strings in

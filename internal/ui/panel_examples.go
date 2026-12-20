@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -37,22 +38,11 @@ func (g *GUIApp) buildExamplePublisherPanel(win fyne.Window, appendStatus func(s
 			rows.Add(container.NewBorder(nil, nil, nil, widget.NewButton("Remove", func() {
 				versions = append(versions[:index], versions[index+1:]...)
 				refresh()
-			}), widget.NewLabel(fmt.Sprintf("UE %s: %s", v.ueVer, v.sourcePath))))
+			}), releaseText(fmt.Sprintf("UE %s  ·  %s", v.ueVer, v.sourcePath))))
 		}
 		rows.Refresh()
 	}
 	kind.OnChanged = func(string) { versions = nil; refresh() }
-	browse := widget.NewButton("Browse", func() {
-		dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
-			if err != nil {
-				dialog.ShowError(err, win)
-				return
-			}
-			if uri != nil {
-				source.SetText(normalizeURIPath(uri))
-			}
-		}, win)
-	})
 	add := widget.NewButton("Add version", func() {
 		ue := strings.TrimSpace(version.Text)
 		if !regexp.MustCompile(`^\d+\.\d+$`).MatchString(ue) {
@@ -105,11 +95,28 @@ func (g *GUIApp) buildExamplePublisherPanel(win fyne.Window, appendStatus func(s
 		snapshot := append([]versionEntry(nil), versions...)
 		g.showOfflinePublisherDialog(win, kind.Selected, &SystemManifest{ID: id, Name: id}, snapshot, "", "", appendStatus)
 	})
-	help := widget.NewLabel("Content Example copies the selected folder's contents into an existing project's Content folder. Preserve original asset paths and include dependencies. Project Example creates a complete project in an empty folder. Game Feature Plugin installs a content-only Game Feature with an Active built-in state.")
-	help.Wrapping = fyne.TextWrapWord
-	return newGTCard("Example Installer Builder", "Package examples as standalone installers for website downloads",
-		container.NewVBox(widget.NewLabel("Example name"), name, kind,
-			help,
-			container.NewBorder(nil, nil, widget.NewLabel("UE version"), nil, version),
-			container.NewBorder(nil, nil, nil, browse, source), add, rows, build))
+	build.Importance = widget.HighImportance
+	help := releaseText("")
+	kind.OnChanged = func(s string) {
+		versions = nil
+		refresh()
+		switch s {
+		case "Content Example":
+			help.SetText("Choose the contents of the Content folder. Keep asset paths and dependencies intact for existing projects.")
+		case "Project Example":
+			help.SetText("Choose a complete Unreal project. The installer will require an empty destination directory.")
+		case "Game Feature Plugin":
+			help.SetText("Choose a content-only Game Feature plugin with an Active built-in state.")
+		}
+	}
+	kind.OnChanged(kind.Selected)
+	left := releaseSection("Example source", container.NewVBox(
+		container.New(layout.NewFormLayout(),
+			newGTLabel("Example"), name,
+			newGTLabel("Package"), kind,
+			newGTLabel("UE version"), version,
+			newGTLabel("Source"), releasePath(win, source)),
+		help, add))
+	right := releaseSection("Standalone installers", container.NewVBox(rows, build))
+	return container.NewPadded(container.NewGridWithColumns(2, left, right))
 }

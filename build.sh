@@ -120,81 +120,39 @@ func Summary() string {
 }
 INFO_EOF
 
-resolve_upx() {
-    if command -v upx &> /dev/null; then
-        echo "upx"
-        return
-    fi
-    
-    TOOLS_DIR="$SCRIPT_DIR/.tools"
-    LOCAL_UPX="$TOOLS_DIR/upx"
-    
-    if [ -x "$LOCAL_UPX" ]; then
-        echo "$LOCAL_UPX"
-        return
-    fi
-    
-    echo "UPX not found in PATH. Automatically downloading UPX..." >&2
-    mkdir -p "$TOOLS_DIR"
-    
-    OS_NAME=$(uname -s | tr '[:upper:]' '[:lower:]')
-    ARCH=$(uname -m)
-    
-    if [ "$OS_NAME" = "darwin" ]; then
-        echo "Official prebuilt UPX binaries are not available for macOS." >&2
-        echo "Please install UPX via Homebrew: brew install upx" >&2
-        return
-    elif [ "$OS_NAME" = "linux" ]; then
-        if [ "$ARCH" = "x86_64" ]; then
-            UPX_URL="https://github.com/upx/upx/releases/download/v5.2.0/upx-5.2.0-amd64_linux.tar.xz"
-            DIR_NAME="upx-5.2.0-amd64_linux"
-        elif [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
-            UPX_URL="https://github.com/upx/upx/releases/download/v5.2.0/upx-5.2.0-arm64_linux.tar.xz"
-            DIR_NAME="upx-5.2.0-arm64_linux"
-        else
-            echo "Unsupported architecture for UPX auto-download: $ARCH" >&2
-            return
-        fi
+compress_binary() {
+    local binary="$1" tool
+    if command -v upx >/dev/null; then
+        tool=upx
+    elif [[ -x "$SCRIPT_DIR/.tools/upx" ]]; then
+        tool="$SCRIPT_DIR/.tools/upx"
+    elif command -v upx.exe >/dev/null && command -v wslpath >/dev/null; then
+        tool=upx.exe
+        binary=$(wslpath -w "$(realpath "$binary")")
     else
-        echo "Unsupported OS for UPX auto-download: $OS_NAME" >&2
-        return
+        echo "Install UPX before exporting a compressed installer." >&2
+        return 1
     fi
-    
-    TAR_PATH="$TOOLS_DIR/upx.tar.xz"
-    curl -sL "$UPX_URL" -o "$TAR_PATH" || return
-    tar -xf "$TAR_PATH" -C "$TOOLS_DIR" || return
-    
-    if [ -f "$TOOLS_DIR/$DIR_NAME/upx" ]; then
-        cp "$TOOLS_DIR/$DIR_NAME/upx" "$LOCAL_UPX"
-        chmod +x "$LOCAL_UPX"
-    fi
-    
-    rm -f "$TAR_PATH"
-    rm -rf "$TOOLS_DIR/$DIR_NAME"
-    
-    if [ -x "$LOCAL_UPX" ]; then
-        echo "$LOCAL_UPX"
-    fi
+    "$tool" --best --lzma "$binary"
+    "$tool" -t "$binary"
 }
 
-echo "Compiling native Go application..."
-go build -ldflags "-s -w" -o "$EXE_PATH" ./cmd/main
+if [[ "$USE_UPX" == true && "$SKIP_UPX" == true ]]; then
+    echo "Choose either --use-upx or --skip-upx" >&2
+    exit 1
+fi
 
-if [ "$SKIP_UPX" = false ]; then
-    UPX_BIN=$(resolve_upx)
-    if [ -n "$UPX_BIN" ]; then
-        echo "Compressing executable with UPX..."
-        "$UPX_BIN" --best --lzma "$EXE_PATH" || echo "UPX compression failed"
-    elif [ "$USE_UPX" = true ]; then
-        echo "UPX requested but could not be resolved or downloaded"
-        exit 1
-    else
-        echo "UPX not found and auto-download failed; build continues uncompressed."
-    fi
+echo "Compressing embedded packs with ZIP Deflate..."
+go run ./cmd/packassets
+echo "Compiling native Go application..."
+go build -tags packedassets -trimpath -ldflags "-s -w -buildid=" -o "$EXE_PATH" ./cmd/main
+
+if [ "$USE_UPX" = true ]; then
+    compress_binary "$EXE_PATH"
 fi
 
 echo "Generating build metadata..."
-sha256sum "$EXE_PATH" > "$EXE_PATH.sha256"
+(cd "$BUILD_DIR" && sha256sum "$(basename "$EXE_PATH")") > "$EXE_PATH.sha256"
 
 cat << META_EOF > "$BUILD_DIR/gorgeous-installer.build.json"
 {
@@ -229,17 +187,13 @@ if [ "$CROSS_WINDOWS" = true ]; then
     else
         echo "Cross-compiling for Windows (amd64)..."
         GOOS=windows GOARCH=amd64 CGO_ENABLED=1 CC="$WIN_CC" \
-            go build -ldflags "-s -w -H windowsgui" -o "$WIN_EXE" ./cmd/main
+            go build -tags packedassets -trimpath -ldflags "-s -w -buildid= -H windowsgui" -o "$WIN_EXE" ./cmd/main
 
-        if [ "$SKIP_UPX" = false ]; then
-            WIN_UPX_BIN=$(resolve_upx)
-            if [ -n "$WIN_UPX_BIN" ]; then
-                echo "Compressing Windows executable with UPX..."
-                "$WIN_UPX_BIN" --best --lzma "$WIN_EXE" || echo "UPX compression failed for Windows build"
-            fi
+        if [ "$USE_UPX" = true ]; then
+            compress_binary "$WIN_EXE"
         fi
 
-        sha256sum "$WIN_EXE" > "$WIN_EXE.sha256"
+        (cd "$BUILD_DIR" && sha256sum "$(basename "$WIN_EXE")") > "$WIN_EXE.sha256"
         echo "Windows build: $WIN_EXE"
     fi
 fi

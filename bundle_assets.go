@@ -1,17 +1,11 @@
 package bundle
 
 import (
-	"embed"
 	"io/fs"
 )
 
-// Files contains installer assets embedded from project root at build time.
-//
-//go:embed config.json icon.png packs/**
-var Files embed.FS
-
 func ReadFile(name string) ([]byte, error) {
-	return Files.ReadFile(name)
+	return fs.ReadFile(Files, name)
 }
 
 func ReadDir(name string) ([]fs.DirEntry, error) {

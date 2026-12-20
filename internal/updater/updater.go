@@ -43,7 +43,7 @@ func CheckForUpdates(currentVersion string, installedNatively bool) (string, boo
 	if cleanCurrent == cleanLatest {
 		return "", false
 	}
-	if order, ok := compareReleaseVersions(cleanLatest, cleanCurrent); ok {
+	if order, ok := CompareReleaseVersions(cleanLatest, cleanCurrent); ok {
 		if order > 0 {
 			return resp.LatestVersion, true
 		}
@@ -84,7 +84,7 @@ legacyNamedVersions:
 	return "", false
 }
 
-// ParseVersion is the legacy display helper; update ordering uses compareReleaseVersions.
+// ParseVersion is the legacy display helper; update ordering uses CompareReleaseVersions.
 // It strips dots and non-numeric characters to form an integer version
 // e.g. "1.0.0" -> 100, "v1.2.3" -> 123
 func ParseVersion(v string) int {

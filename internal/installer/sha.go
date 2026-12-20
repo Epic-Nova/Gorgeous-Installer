@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,6 +26,7 @@ type SHAMismatch struct {
 
 // SHAValidationReport summarizes checksum validation results for one pack version.
 type SHAValidationReport struct {
+	Download     string
 	PackVersion  string
 	ManifestPath string
 	TotalEntries int
@@ -33,13 +35,88 @@ type SHAValidationReport struct {
 	Mismatches   []SHAMismatch
 }
 
+// DownloadForSHA recognizes explicitly selected release sidecars. Configured
+// manifests are always relative to the pack, regardless of their filename.
+func DownloadForSHA(selected string) string {
+	name := filepath.Base(selected)
+	ext := filepath.Ext(name)
+	switch strings.ToLower(ext) {
+	case ".sha256", ".sha":
+	default:
+		return ""
+	}
+	name = strings.TrimSuffix(name, ext)
+	lower := strings.ToLower(name)
+	for _, suffix := range []string{".exe", ".zip", ".tar.gz", ".tgz", ".tar.xz", ".appimage"} {
+		if strings.HasSuffix(lower, suffix) {
+			return name
+		}
+	}
+	if lower == "gorgeous-installer" || strings.HasPrefix(lower, "gorgeous-installer-") {
+		return name
+	}
+	return ""
+}
+
+// ValidateSelectedSHA verifies one adjacent download, or a pack manifest.
+// Never resolve an arbitrary filename supplied by checksum file contents.
+func ValidateSelectedSHA(pack *config.PackVersion, selected string) (*SHAValidationReport, error) {
+	name := DownloadForSHA(selected)
+	if name == "" {
+		return ValidatePackSHA(pack, selected)
+	}
+	data, err := os.ReadFile(selected)
+	if err != nil {
+		return nil, fmt.Errorf("read download checksum: %w", err)
+	}
+	line := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
+	if len(line) < 64 || !isSHA256Hex(strings.ToLower(line[:64])) || strings.ContainsAny(line, "\r\n") {
+		return nil, fmt.Errorf("expected a single SHA-256 checksum for %s", name)
+	}
+	if len(line) > 64 {
+		listed := strings.TrimPrefix(strings.TrimLeft(line[64:], " \t"), "*")
+		if (line[64] != ' ' && line[64] != '\t') || listed != name {
+			return nil, fmt.Errorf("checksum must name the adjacent file %s", name)
+		}
+	}
+	report := &SHAValidationReport{Download: name, ManifestPath: selected, TotalEntries: 1}
+	target := filepath.Join(filepath.Dir(selected), name)
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		report.MissingFiles = []string{name}
+		return report, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("expected a regular file next to the checksum: %s", name)
+	}
+	file, err := os.Open(target)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	digest := sha256.New()
+	if _, err := io.Copy(digest, file); err != nil {
+		return nil, err
+	}
+	expected, actual := strings.ToLower(line[:64]), hex.EncodeToString(digest.Sum(nil))
+	if expected == actual {
+		report.MatchedFiles = 1
+	} else {
+		report.Mismatches = []SHAMismatch{{FilePath: name, Expected: expected, Actual: actual}}
+	}
+	return report, nil
+}
+
 // IsValid returns true when no missing or mismatching files were found.
 func (r *SHAValidationReport) IsValid() bool {
 	if r == nil {
 		return false
 	}
 
-	return len(r.MissingFiles) == 0 && len(r.Mismatches) == 0 && r.TotalEntries > 0
+	return len(r.MissingFiles) == 0 && len(r.Mismatches) == 0 && r.MatchedFiles > 0 && r.MatchedFiles == r.TotalEntries
 }
 
 // ResolvePackSHAManifestPath locates a checksum manifest for the provided pack version.
@@ -113,13 +190,13 @@ func ValidatePackSHA(packVersion *config.PackVersion, manifestPath string) (*SHA
 	report := &SHAValidationReport{
 		PackVersion:  packVersion.Version,
 		ManifestPath: resolvedManifest,
-		TotalEntries: len(entries),
 	}
 
 	for _, entry := range entries {
 		if isSHAControlFile(entry.FilePath) {
 			continue
 		}
+		report.TotalEntries++
 
 		data, readErr := readPackFileData(packRoot, entry.FilePath)
 		if readErr != nil {

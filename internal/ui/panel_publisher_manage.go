@@ -5,10 +5,8 @@ package ui
 import (
 	"fmt"
 	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"strings"
@@ -17,236 +15,62 @@ import (
 )
 
 func (g *GUIApp) buildManageContentSection(win fyne.Window, appendStatus func(string, ...any)) fyne.CanvasObject {
-	packsList := container.NewVBox()
-	installerList := container.NewVBox()
-	pluginsList := container.NewVBox()
-
-	var refreshAll func()
-	var refreshPacks func()
-	var refreshInstaller func()
-	var refreshPlugins func()
-
-	refreshAll = func() {
-		refreshPacks()
-		refreshInstaller()
-		refreshPlugins()
-	}
-
-	refreshPacks = func() {
-		packsList.Objects = []fyne.CanvasObject{widget.NewLabel("Loading...")}
-		packsList.Refresh()
-
-		go func() {
-			systems, err := api.GetAllSystems()
-			fyne.Do(func() {
-				packsList.Objects = nil
-				if err != nil {
-					packsList.Add(widget.NewLabel("Failed to fetch systems: " + err.Error()))
-					packsList.Refresh()
-					return
-				}
-
-				packs := filterPacks(systems)
-				if len(packs) == 0 {
-					packsList.Add(widget.NewLabel("No pack updates found."))
-					packsList.Refresh()
-					return
-				}
-
-				for _, sys := range packs {
-					s := sys
-					editBtn := widget.NewButtonWithIcon("Edit", theme.SettingsIcon(), func() {
-						g.showEditDialog(s, win, refreshAll, appendStatus)
-					})
-					delBtn := newAccentButton("Delete", accentUpdate, func() {
-						g.showDeleteDialog(s, win, refreshAll, appendStatus)
-					})
-
-					lbl := widget.NewLabel(fmt.Sprintf("%s (%s) - %s", s.DisplayName, s.SystemId, s.Version))
-					lbl.TextStyle = fyne.TextStyle{Bold: true}
-					lbl.Truncation = fyne.TextTruncateEllipsis
-
-					row := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), lbl)
-					paddedRow := container.NewPadded(row)
-
-					var childElements []fyne.CanvasObject
-					for _, v := range s.Versions {
-						masterText := ""
-						if v.IsMasterUpdate {
-							masterText = " (Master)"
-						}
-						childLbl := widget.NewLabel("  ↳ Update " + v.Version + masterText)
-						if v.IsMasterUpdate {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true, Bold: true}
-						} else {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true}
-						}
-						childElements = append(childElements, container.NewPadded(childLbl))
-					}
-
-					childrenBox := container.NewVBox(childElements...)
-
-					bg := canvas.NewRectangle(theme.InputBackgroundColor())
-					bg.CornerRadius = 4
-
-					systemBox := container.NewStack(bg, container.NewVBox(paddedRow, childrenBox))
-					packsList.Add(systemBox)
-				}
-				packsList.Refresh()
-			})
-		}()
-	}
-
-	refreshInstaller = func() {
-		installerList.Objects = []fyne.CanvasObject{widget.NewLabel("Loading...")}
-		installerList.Refresh()
-
-		go func() {
-			systems, err := api.GetAllSystems()
-			fyne.Do(func() {
-				installerList.Objects = nil
-				if err != nil {
-					installerList.Add(widget.NewLabel("Failed to fetch systems: " + err.Error()))
-					installerList.Refresh()
-					return
-				}
-
-				installerSystems := filterInstallerUpdates(systems)
-				if len(installerSystems) == 0 {
-					installerList.Add(widget.NewLabel("No installer updates found."))
-					installerList.Refresh()
-					return
-				}
-
-				for _, sys := range installerSystems {
-					s := sys
-					editBtn := widget.NewButtonWithIcon("Edit", theme.SettingsIcon(), func() {
-						g.showEditDialog(s, win, refreshAll, appendStatus)
-					})
-					delBtn := newAccentButton("Delete", accentUpdate, func() {
-						g.showDeleteDialog(s, win, refreshAll, appendStatus)
-					})
-
-					lbl := widget.NewLabel(fmt.Sprintf("%s (%s) - %s", s.DisplayName, s.SystemId, s.Version))
-					lbl.TextStyle = fyne.TextStyle{Bold: true}
-					lbl.Truncation = fyne.TextTruncateEllipsis
-
-					row := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), lbl)
-					paddedRow := container.NewPadded(row)
-
-					var childElements []fyne.CanvasObject
-					for _, v := range s.Versions {
-						masterText := ""
-						if v.IsMasterUpdate {
-							masterText = " (Master)"
-						}
-						childLbl := widget.NewLabel("  ↳ Update " + v.Version + masterText)
-						if v.IsMasterUpdate {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true, Bold: true}
-						} else {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true}
-						}
-						childElements = append(childElements, container.NewPadded(childLbl))
-					}
-
-					childrenBox := container.NewVBox(childElements...)
-
-					bg := canvas.NewRectangle(theme.InputBackgroundColor())
-					bg.CornerRadius = 4
-
-					systemBox := container.NewStack(bg, container.NewVBox(paddedRow, childrenBox))
-					installerList.Add(systemBox)
-				}
-				installerList.Refresh()
-			})
-		}()
-	}
-
-	refreshPlugins = func() {
-		pluginsList.Objects = []fyne.CanvasObject{widget.NewLabel("Loading...")}
-		pluginsList.Refresh()
-
-		go func() {
-			systems, err := api.GetAllSystems()
-			fyne.Do(func() {
-				pluginsList.Objects = nil
-				if err != nil {
-					pluginsList.Add(widget.NewLabel("Failed to fetch systems: " + err.Error()))
-					pluginsList.Refresh()
-					return
-				}
-
-				pluginSystems := filterPluginUpdates(systems)
-				if len(pluginSystems) == 0 {
-					pluginsList.Add(widget.NewLabel("No plugin updates found."))
-					pluginsList.Refresh()
-					return
-				}
-
-				for _, sys := range pluginSystems {
-					s := sys
-					editBtn := widget.NewButtonWithIcon("Edit", theme.SettingsIcon(), func() {
-						g.showEditDialog(s, win, refreshAll, appendStatus)
-					})
-					delBtn := newAccentButton("Delete", accentUpdate, func() {
-						g.showDeleteDialog(s, win, refreshAll, appendStatus)
-					})
-
-					lbl := widget.NewLabel(fmt.Sprintf("%s (%s) - %s", s.DisplayName, s.SystemId, s.Version))
-					lbl.TextStyle = fyne.TextStyle{Bold: true}
-					lbl.Truncation = fyne.TextTruncateEllipsis
-
-					row := container.NewBorder(nil, nil, nil, container.NewHBox(editBtn, delBtn), lbl)
-					paddedRow := container.NewPadded(row)
-
-					var childElements []fyne.CanvasObject
-					for _, v := range s.Versions {
-						masterText := ""
-						if v.IsMasterUpdate {
-							masterText = " (Master)"
-						}
-						childLbl := widget.NewLabel("  ↳ Update " + v.Version + masterText)
-						if v.IsMasterUpdate {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true, Bold: true}
-						} else {
-							childLbl.TextStyle = fyne.TextStyle{Italic: true}
-						}
-						childElements = append(childElements, container.NewPadded(childLbl))
-					}
-
-					childrenBox := container.NewVBox(childElements...)
-
-					bg := canvas.NewRectangle(theme.InputBackgroundColor())
-					bg.CornerRadius = 4
-
-					systemBox := container.NewStack(bg, container.NewVBox(paddedRow, childrenBox))
-					pluginsList.Add(systemBox)
-				}
-				pluginsList.Refresh()
-			})
-		}()
-	}
-
-	refreshBtn := newAccentButton("Refresh", accentUpdate, func() {
-		refreshAll()
-	})
-
-	header := container.NewHBox(layout.NewSpacer(), container.NewGridWrap(fyne.NewSize(100, 35), refreshBtn))
-
+	packs, plugins, installers := container.NewVBox(), container.NewVBox(), container.NewVBox()
 	tabs := container.NewAppTabs(
-		container.NewTabItem("Packs", packsList),
-		container.NewTabItem("Installer", installerList),
-		container.NewTabItem("Plugins", pluginsList),
-	)
-	tabs.SetTabLocation(container.TabLocationTop)
-
-	manageSection := newGTCard("Manage Content", "Manage and edit existing release metadata",
-		container.NewBorder(header, nil, nil, nil, tabs),
-	)
-
-	refreshAll()
-
-	return manageSection
+		container.NewTabItem("Systems", container.NewVScroll(packs)),
+		container.NewTabItem("Plugins", container.NewVScroll(plugins)),
+		container.NewTabItem("Installer", container.NewVScroll(installers)))
+	status := newGTLabel("Refresh to retrieve published releases.")
+	refresh := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), nil)
+	var refreshAll func()
+	render := func(list *fyne.Container, systems []api.SystemItem) {
+		list.RemoveAll()
+		if len(systems) == 0 {
+			list.Add(widget.NewLabel("No published releases."))
+		}
+		for _, s := range systems {
+			edit := widget.NewButtonWithIcon("Edit", theme.DocumentCreateIcon(), func() { g.showEditDialog(s, win, refreshAll, appendStatus) })
+			remove := widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), func() { g.showDeleteDialog(s, win, refreshAll, appendStatus) })
+			remove.Importance = widget.DangerImportance
+			name := releaseText(s.DisplayName)
+			name.TextStyle = fyne.TextStyle{Bold: true}
+			header := container.NewBorder(nil, nil, nil, container.NewHBox(edit, remove), container.NewVBox(name, releaseText(s.SystemId+"  ·  "+s.Version)))
+			body := container.NewVBox(header)
+			if len(s.Versions) > 0 {
+				details := container.NewVBox()
+				for _, v := range s.Versions {
+					label := v.Version
+					if v.IsMasterUpdate {
+						label += "  ·  master"
+					}
+					details.Add(widget.NewLabel(label))
+				}
+				body.Add(widget.NewAccordion(widget.NewAccordionItem(fmt.Sprintf("Versions (%d)", len(s.Versions)), details)))
+			}
+			list.Add(newGTRoundedSurface(gtBg1, 10, container.NewPadded(body)))
+		}
+	}
+	refreshAll = func() {
+		refresh.Disable()
+		setCanvasText(status, "Retrieving releases…")
+		go func() {
+			systems, err := api.GetAllSystems()
+			fyne.Do(func() {
+				refresh.Enable()
+				if err != nil {
+					setCanvasText(status, "Could not retrieve releases")
+					dialog.ShowError(err, win)
+					return
+				}
+				render(packs, filterPacks(systems))
+				render(plugins, filterPluginUpdates(systems))
+				render(installers, filterInstallerUpdates(systems))
+				setCanvasText(status, fmt.Sprintf("%d published entries", len(systems)))
+			})
+		}()
+	}
+	refresh.OnTapped = refreshAll
+	return container.NewPadded(container.NewBorder(container.NewBorder(nil, nil, status, refresh), nil, nil, nil, tabs))
 }
 
 func filterPacks(systems []api.SystemItem) []api.SystemItem {

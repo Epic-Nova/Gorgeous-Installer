@@ -18,6 +18,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"gorgeous-installer/internal/config"
 	"gorgeous-installer/internal/installer"
+	"gorgeous-installer/internal/integrationpack"
+	"gorgeous-installer/internal/publishing"
+	"gorgeous-installer/internal/safepath"
 )
 
 type versionEntry struct {
@@ -44,9 +47,13 @@ func (g *GUIApp) showOfflinePublisherDialog(win fyne.Window, publishMode string,
 		titleText = "Offline Builder"
 	}
 
+	prompt := "Select output directory for the standalone installer:"
+	if manifest != nil && manifest.PackType == integrationpack.Kind {
+		prompt = "Select output directory for the Integration Pack ZIP:"
+	}
 	content := container.NewVBox(
 		widget.NewLabel(titleText),
-		widget.NewLabel("Select output directory for the standalone installer:"),
+		widget.NewLabel(prompt),
 		widget.NewSeparator(),
 		container.NewHBox(widget.NewLabel("Output:"), container.NewGridWrap(fyne.NewSize(300, 35), outDirEntry), browseBtn),
 	)
@@ -147,6 +154,27 @@ func (g *GUIApp) runOfflinePublish(win fyne.Window, publishMode string, versions
 	})
 	updateStatus("Starting offline publish build for %s", manifestName)
 
+	if manifest != nil && manifest.PackType == integrationpack.Kind && publishMode == "Pack Update" {
+		for _, v := range versions {
+			folder, err := safepath.Inside(outDir, v.ueVer)
+			if err != nil {
+				updateStatus("Invalid engine version folder: %v", err)
+				return
+			}
+			file, err := integrationpack.Build(filepath.Join(v.sourcePath, "SystemManifest.json"), folder, true)
+			if err != nil {
+				updateStatus("Integration Pack failed: %v", err)
+				return
+			}
+			if err := publishing.WriteChecksum(file); err != nil {
+				updateStatus("Integration Pack checksum failed: %v", err)
+				return
+			}
+			updateStatus("Built Integration Pack: %s", file)
+		}
+		return
+	}
+
 	if publishMode == "Installer Update" {
 		updateStatus("Zipping Installer Update to output directory...")
 		outZip := filepath.Join(outDir, fmt.Sprintf("%s-%s.zip", manifestID, sysVer))
@@ -189,6 +217,10 @@ func (g *GUIApp) runOfflinePublish(win fyne.Window, publishMode string, versions
 			return
 		}
 
+		if err := publishing.WriteChecksum(outZip); err != nil {
+			updateStatus("Installer Update checksum failed: %v", err)
+			return
+		}
 		fyne.Do(func() {
 			if progress != nil {
 				progress.Hide()
@@ -331,7 +363,7 @@ func (g *GUIApp) runOfflinePublish(win fyne.Window, publishMode string, versions
 					if b, err := os.ReadFile(p); err == nil {
 						var m SystemManifest
 						if json.Unmarshal(b, &m) == nil {
-							if m.IsCoreSystem {
+							if m.IsCoreSystem || m.PackType == integrationpack.Kind {
 								exclusions = append(exclusions, m.PayloadPaths...)
 							}
 						}
@@ -440,7 +472,11 @@ func (g *GUIApp) runOfflinePublish(win fyne.Window, publishMode string, versions
 			updateStatus("Failed to set Linux executable permission: %v", err)
 			return
 		}
-		updateStatus("Linux binary copied!")
+		if err := publishing.WriteChecksum(linuxBinDst); err != nil {
+			updateStatus("Linux installer checksum failed: %v", err)
+			return
+		}
+		updateStatus("Linux binary and checksum copied.")
 	}
 	windowsBinSrc := filepath.Join(tempDir, "build", "gorgeous-installer.exe")
 	windowsBinDst := filepath.Join(outDir, fmt.Sprintf("Gorgeous-Installer-%s.exe", manifestID))
@@ -449,64 +485,29 @@ func (g *GUIApp) runOfflinePublish(win fyne.Window, publishMode string, versions
 			updateStatus("Failed to copy Windows binary: %v", err)
 			return
 		}
-		updateStatus("Windows binary copied!")
+		if err := publishing.WriteChecksum(windowsBinDst); err != nil {
+			updateStatus("Windows installer checksum failed: %v", err)
+			return
+		}
+		updateStatus("Windows binary and checksum copied.")
 	}
 
-	// For Installer Update, create a final zip
-	if publishMode == "Installer Update" {
-		// Copy binaries to temp dir for zipping
-		linuxBinTemp := filepath.Join(tempDir, "Gorgeous-Installer-"+manifestID)
-		windowsBinTemp := filepath.Join(tempDir, "Gorgeous-Installer-"+manifestID+".exe")
-		if _, err := os.Stat(linuxBinSrc); err == nil {
-			copyFile(linuxBinSrc, linuxBinTemp)
-			os.Chmod(linuxBinTemp, 0755)
-		}
-		if _, err := os.Stat(windowsBinSrc); err == nil {
-			copyFile(windowsBinSrc, windowsBinTemp)
-		}
-
-		// Copy packs to temp dir for zipping
-		if err := copyPublisherTree(packsDir, tempDir); err != nil {
-			updateStatus("Failed to prepare packs: %v", err)
-			return
-		}
-
-		updateStatus("Creating final installer zip...")
-		finalZip := filepath.Join(outDir, fmt.Sprintf("%s.zip", manifestID))
-		if err := writePublisherZIP(tempDir, finalZip, false); err != nil {
-			updateStatus("Failed to create final zip: %v", err)
-		} else {
-			updateStatus("Final installer zip created: %s", finalZip)
-		}
-	} else {
-		// For Plugin/Pack updates, create a zip with just packs and config.json
-		updateStatus("Creating offline update zip...")
-		// Copy packs to temp dir for zipping (this includes SHA files)
-		if err := copyPublisherTree(packsDir, filepath.Join(tempDir, "packs")); err != nil {
-			updateStatus("Failed to prepare packs: %v", err)
-			return
-		}
-
-		offlineZip := filepath.Join(outDir, fmt.Sprintf("Gorgeous-Installer-%s.zip", manifestID))
-		if err := writePublisherZIP(tempDir, offlineZip, false); err != nil {
-			updateStatus("Failed to create offline update zip: %v", err)
-			return
-		} else {
-			updateStatus("Offline update zip created: %s", offlineZip)
-		}
+	updateStatus("Creating offline update ZIP and SHA-256...")
+	offlineZip := filepath.Join(outDir, fmt.Sprintf("Gorgeous-Installer-%s.zip", manifestID))
+	if err := writePayloadZIP(tempDir, offlineZip); err != nil {
+		updateStatus("Failed to create offline update ZIP: %v", err)
+		return
 	}
-
+	if err := publishing.WriteChecksum(offlineZip); err != nil {
+		updateStatus("Offline update checksum failed: %v", err)
+		return
+	}
 	updateStatus("Offline publisher build completed! Files written to %s", outDir)
-
 	fyne.Do(func() {
 		if progress != nil {
 			progress.Hide()
 		}
-		if publishMode == "Installer Update" {
-			dialog.ShowInformation("Offline Publish Complete", fmt.Sprintf("Standalone installer package built!\n\nOutput directory:\n%s", outDir), win)
-		} else {
-			dialog.ShowInformation("Offline Publish Complete", fmt.Sprintf("Pack and binaries generated!\n\nOutput directory:\n%s", outDir), win)
-		}
+		dialog.ShowInformation("Offline export complete", "Installer, update ZIP and SHA-256 files written to\n"+outDir, win)
 	})
 }
 

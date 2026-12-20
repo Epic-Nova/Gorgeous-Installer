@@ -309,6 +309,13 @@ if ($skippedSHAVersions.Count -gt 0) {
 }
 }
 
+Write-Host "Compressing embedded packs with ZIP Deflate..." -ForegroundColor Yellow
+go run ./cmd/packassets
+if ($LASTEXITCODE -ne 0) {
+    Pop-Location
+    throw "Failed to compress the installer payload."
+}
+
 Write-Host "Generating icon file..." -ForegroundColor Yellow
 go run .\cmd\iconify\main.go -in icon.png -out $icoPath
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $icoPath)) {
@@ -364,7 +371,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 Write-Host "Go compiler progress (packages are shown as they compile; linking follows)..." -ForegroundColor Cyan
 $compileTimer = [System.Diagnostics.Stopwatch]::StartNew()
 # Keep native output connected to the PowerShell window so -v streams each package.
-go build -v -trimpath -ldflags $ldflags -o $exePath ./cmd/main
+go build -v -tags packedassets -trimpath -ldflags $ldflags -o $exePath ./cmd/main
 $compileExitCode = $LASTEXITCODE
 $compileTimer.Stop()
 if ($compileExitCode -ne 0 -or -not (Test-Path $exePath)) {
@@ -375,7 +382,12 @@ if ($compileExitCode -ne 0 -or -not (Test-Path $exePath)) {
 Write-Host ("Compilation and linking completed in {0:N1}s" -f $compileTimer.Elapsed.TotalSeconds) -ForegroundColor Green
 
 Write-Host "Patching executable resources (icon + version info)..." -ForegroundColor Yellow
-go run github.com/tc-hib/go-winres@v0.3.3 -- patch --in $generatedWinresPath --no-backup $exePath
+$winresTool = Get-Command go-winres -ErrorAction SilentlyContinue
+if ($winresTool -and ((go version -m $winresTool.Source) -match '^\s*mod\s+github.com/tc-hib/go-winres\s+v0\.3\.3\s')) {
+    & $winresTool.Source patch --in $generatedWinresPath --no-backup $exePath
+} else {
+    go run github.com/tc-hib/go-winres@v0.3.3 patch --in $generatedWinresPath --no-backup $exePath
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Resource patch failed" -ForegroundColor Red
     Pop-Location
@@ -386,7 +398,7 @@ if (Test-Path $generatedWinresPath) {
     Remove-Item $generatedWinresPath -Force
 }
 
-if ($UseUPX -or -not $SkipUPX) {
+if ($UseUPX) {
     Write-Host "Applying UPX size optimization..." -ForegroundColor Yellow
     $upxPath = Resolve-UPXExecutable
     if ($upxPath) {
@@ -397,14 +409,12 @@ if ($UseUPX -or -not $SkipUPX) {
             Pop-Location
             exit 1
         }
+        & $upxPath -t $exePath
+        if ($LASTEXITCODE -ne 0) { throw 'UPX integrity test failed' }
         Write-Host "UPX compression completed" -ForegroundColor Green
     } else {
-        if ($UseUPX) {
-            Write-Host "UPX was requested but not found in PATH" -ForegroundColor Red
-            Pop-Location
-            exit 1
-        }
-        Write-Host "UPX not found in PATH; build continues uncompressed (install UPX or use -UseUPX for strict mode)" -ForegroundColor Yellow
+        Pop-Location
+        throw 'UPX was requested but not found in PATH'
     }
 }
 

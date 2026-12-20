@@ -8,7 +8,52 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"gorgeous-installer/internal/installer"
+	"gorgeous-installer/internal/publishing"
 )
+
+func TestOfflineDownloadContainsOnlyPayloadAndHasValidSidecar(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"config.json", "packs/5.4/Example.uasset", "packs/5.4.sha256", "packs/README.md", ".git/config", "internal/api/api.go", "build/installer-assets.zip", "build/gorgeous-installer.exe"} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output := filepath.Join(t.TempDir(), "Gorgeous-Installer-Example.zip")
+	if err := writePayloadZIP(root, output); err != nil {
+		t.Fatal(err)
+	}
+	z, err := zip.OpenReader(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	expected := map[string]bool{"config.json": true, "packs/5.4/Example.uasset": true, "packs/5.4.sha256": true}
+	for _, file := range z.File {
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		if !expected[file.Name] {
+			t.Fatalf("unexpected file %s in user download", file.Name)
+		}
+		delete(expected, file.Name)
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing payload %v", expected)
+	}
+	if err := publishing.WriteChecksum(output); err != nil {
+		t.Fatal(err)
+	}
+	report, err := installer.ValidateSelectedSHA(nil, output+".sha256")
+	if err != nil || !report.IsValid() {
+		t.Fatalf("download sidecar failed: %+v %v", report, err)
+	}
+}
 
 func TestPublisherPrereleaseKeepsNumericWindowsResources(t *testing.T) {
 	data := []byte(`{"RT_GROUP_ICON":{"APP":{"0000":["icon.png"]}},"RT_VERSION":{"#1":{"0000":{"fixed":{"product_version":"1.0.0.0","file_version":"1.0.0.0"},"info":{"0409":{"ProductVersion":"1.0.0.0","FileVersion":"1.0.0.0","ProductName":"Installer"}}}}}}`)
@@ -49,7 +94,7 @@ func TestPublisherWindowsBuildUsesNativeScript(t *testing.T) {
 
 func TestPublisherLinuxCommandRetainsOptionalCrossBuild(t *testing.T) {
 	cmd := publisherBuildCommand("/tmp/source with spaces", "linux", true, true)
-	if len(cmd.Args) != 4 || cmd.Args[0] != "bash" || !strings.HasSuffix(cmd.Args[1], "build.sh") || cmd.Args[2] != "--clean" || cmd.Args[3] != "--cross-windows" {
+	if len(cmd.Args) != 5 || cmd.Args[0] != "bash" || !strings.HasSuffix(cmd.Args[1], "build.sh") || cmd.Args[2] != "--use-upx" || cmd.Args[3] != "--clean" || cmd.Args[4] != "--cross-windows" {
 		t.Fatalf("Linux build options changed: %q", cmd.Args)
 	}
 }
@@ -215,7 +260,7 @@ func TestNativeWindowsBuildScriptPackManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := filepath.Join(dir, "manifest.sha256")
-	harness := `param($BuildScript,$Pack,$Manifest)
+	harness := `param($BuildScript,$Pack,$Manifest,[switch]$UseUPX)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($BuildScript,[ref]$null,[ref]$null)
 $functions=$ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Test-IsSHAControlFile','Resolve-RelativeToRoot','New-PackSHAManifest','Get-PackRelativePath') },$true)

@@ -80,7 +80,7 @@ func patchPublisherWinresVersion(data []byte, version string) ([]byte, error) {
 
 func publisherBuildCommand(sourceDir, goos string, clean, crossWindows bool) *exec.Cmd {
 	if goos == "windows" {
-		args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(sourceDir, "build.ps1")}
+		args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(sourceDir, "build.ps1"), "-UseUPX"}
 		if clean {
 			args = append(args, "-Clean")
 		}
@@ -94,7 +94,7 @@ func publisherBuildCommand(sourceDir, goos string, clean, crossWindows bool) *ex
 		}
 		return cmd
 	}
-	args := []string{filepath.Join(sourceDir, "build.sh")}
+	args := []string{filepath.Join(sourceDir, "build.sh"), "--use-upx"}
 	if clean {
 		args = append(args, "--clean")
 	}
@@ -134,6 +134,18 @@ func runPublisherBuild(cmd *exec.Cmd, log func(string, ...any)) error {
 }
 
 func writePublisherZIP(sourceDir, destination string, installerSource bool) error {
+	return publisherZIP(sourceDir, destination, installerSource, nil)
+}
+
+// An offline update is produced in the installer checkout. Only the payload
+// and its configuration belong in the download, never Git metadata or binaries.
+func writePayloadZIP(sourceDir, destination string) error {
+	return publisherZIP(sourceDir, destination, false, func(path string) bool {
+		return path == "config.json" || path == "packs" || strings.HasPrefix(path, "packs/") && path != "packs/readme.md"
+	})
+}
+
+func publisherZIP(sourceDir, destination string, installerSource bool, include func(string) bool) error {
 	source, err := filepath.Abs(sourceDir)
 	if err != nil {
 		return err
@@ -178,6 +190,15 @@ func writePublisherZIP(sourceDir, destination string, installerSource bool) erro
 		}
 		name := filepath.ToSlash(rel)
 		lower := strings.ToLower(name)
+		if include != nil && !include(lower) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if lower == "build/installer-assets.zip" || lower == "installer-assets.zip" {
+			return nil // Intermediate copy of the already embedded packs.
+		}
 		if installerSource && (lower == "build" || strings.HasPrefix(lower, "build/") || lower == ".git" || strings.HasPrefix(lower, ".git/") || strings.HasSuffix(lower, ".exe") || strings.HasSuffix(lower, ".syso") || strings.HasSuffix(lower, ".log") || strings.HasSuffix(lower, ".gti")) {
 			if info.IsDir() {
 				return filepath.SkipDir

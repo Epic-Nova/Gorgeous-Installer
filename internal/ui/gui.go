@@ -85,6 +85,8 @@ const (
 	panelProjectMgr
 	panelPublisher
 	panelSettings
+	panelIntegrations
+	panelPrepare
 )
 
 // ─── navButton  ──────────────────────────────────────────────────────────────
@@ -332,24 +334,25 @@ func (r *accentButtonRenderer) Objects() []fyne.CanvasObject { return r.objs }
 
 // GUIApp represents the native GUI application.
 type GUIApp struct {
-	config            *config.Config
-	recompileOnly     bool
-	waitForPID        int
-	reopenProject     bool
-	AutoBuildProject  bool
-	VerifyCompat      bool
-	ProjectPath       string
-	installSucceeded  bool
-	installZipPath    string
-	RegenerateProject bool
+	config             *config.Config
+	recompileOnly      bool
+	waitForPID         int
+	reopenProject      bool
+	AutoBuildProject   bool
+	VerifyCompat       bool
+	ProjectPath        string
+	IntegrationArchive string
+	installSucceeded   bool
+	installZipPath     string
+	RegenerateProject  bool
 
 	win         fyne.Window
 	modalLayer  *fyne.Container
 	toastLayer  *fyne.Container
 	toastLayout *toastLayout
 
-	navItemsBox     *fyne.Container
-	navPublisherBtn *navButton
+	deliveryProfile, deliverySlug *widget.Entry
+	stopDelivery                  context.CancelFunc
 }
 
 // ─── Custom Layouts ──────────────────────────────────────────────────────────
@@ -596,9 +599,9 @@ func (g *GUIApp) Run() {
 		anim.Curve = fyne.AnimationEaseOut
 		anim.Start()
 
-		if id == panelPublisher {
+		if id == panelPrepare || id == panelPublisher {
 			if !win.FullScreen() {
-				win.Resize(fyne.NewSize(1000, 680))
+				win.Resize(fyne.NewSize(1100, 740))
 			}
 		} else {
 			if !win.FullScreen() {
@@ -876,6 +879,9 @@ func (g *GUIApp) Run() {
 			appendStatus("Stopping active compilation before closing...")
 			cancel()
 		}
+		if g.stopDelivery != nil {
+			g.stopDelivery()
+		}
 		win.SetCloseIntercept(nil)
 		win.Close()
 	})
@@ -1074,13 +1080,32 @@ func (g *GUIApp) Run() {
 
 	// New dynamic panels
 	panelObjs[panelProjectMgr] = g.buildProjectsPanel(win, appendStatus)
-	panelObjs[panelPublisher] = g.buildPublisherPanel(win, appendStatus)
+	panelObjs[panelPublisher] = g.buildPublisherPanel(win, appendStatus, func() { switchToPanel(panelPrepare) })
+	panelObjs[panelPrepare] = buildPreparePanel(win, func(path, slug string) {
+		g.deliveryProfile.SetText(path)
+		g.deliverySlug.SetText(slug)
+	})
 	panelObjs[panelSettings] = g.buildSettingsPanel(win, appendStatus)
+	initialPanel := panelInstaller
+	archive := g.IntegrationArchive
+	if archive == "" && g.ProjectPath == "" && !g.recompileOnly && !g.VerifyCompat && !g.AutoBuildProject && g.installZipPath == "" {
+		if exe, err := os.Executable(); err == nil {
+			archive = adjacentIntegrationPack(filepath.Dir(exe))
+		}
+	}
+	if strings.EqualFold(filepath.Ext(os.Getenv("GORGEOUS_PUBLISH_PROFILE")), ".json") && g.IntegrationArchive == "" && g.ProjectPath == "" {
+		initialPanel = panelPrepare
+		win.Resize(fyne.NewSize(1100, 740))
+		win.CenterOnScreen()
+	} else if archive != "" {
+		initialPanel = panelIntegrations
+	}
+	panelObjs[panelIntegrations] = buildIntegrationPanel(win, archive, g.ProjectPath)
 
 	// Stack all panels; only installer starts visible
 	var panelList []fyne.CanvasObject
 	for id, p := range panelObjs {
-		if id != panelInstaller {
+		if id != initialPanel {
 			p.Hide()
 		} else {
 			currentVisiblePanel = p
@@ -1091,8 +1116,11 @@ func (g *GUIApp) Run() {
 
 	// ── Nav rail ──────────────────────────────────────────────────────────────
 	navInstaller := newNavButton(theme.DownloadIcon(), "Installer", func() { switchToPanel(panelInstaller) })
-	navInstaller.SetActive(true)
+	navInstaller.SetActive(initialPanel == panelInstaller)
 	navBtns[panelInstaller] = navInstaller
+	navIntegrations := newNavButton(theme.StorageIcon(), "Packs", func() { switchToPanel(panelIntegrations) })
+	navIntegrations.SetActive(initialPanel == panelIntegrations)
+	navBtns[panelIntegrations] = navIntegrations
 
 	if !isPackless {
 		navSHA := newNavButton(theme.SearchIcon(), "SHA Check", func() { switchToPanel(panelSHACheck) })
@@ -1101,6 +1129,10 @@ func (g *GUIApp) Run() {
 
 	navProjMgr := newNavButton(theme.FolderIcon(), "Projects", func() { switchToPanel(panelProjectMgr) })
 	navBtns[panelProjectMgr] = navProjMgr
+
+	navPrepare := newNavButton(theme.DocumentCreateIcon(), "Prepare", func() { switchToPanel(panelPrepare) })
+	navPrepare.SetActive(initialPanel == panelPrepare)
+	navBtns[panelPrepare] = navPrepare
 
 	navPublisher := newNavButton(theme.UploadIcon(), "Publisher", func() { switchToPanel(panelPublisher) })
 	navBtns[panelPublisher] = navPublisher
@@ -1132,18 +1164,13 @@ func (g *GUIApp) Run() {
 
 	navItems := container.NewVBox(widthAnchor, logoSection, topDivider)
 	navItems.Add(navInstaller)
+	navItems.Add(navIntegrations)
 	if nb, ok := navBtns[panelSHACheck]; ok {
 		navItems.Add(nb)
 	}
 	navItems.Add(futureDivider)
 	navItems.Add(navProjMgr)
-
-	// The Publisher button is now dynamically toggled via YubiKey listener
-
-	// Make navItems and navPublisher globally accessible for settings panel if we want real-time toggle
-	// We can use a package-level variable or just require app restart. We'll use a package variable.
-	g.navItemsBox = navItems
-	g.navPublisherBtn = navPublisher
+	navItems.Add(navPrepare)
 
 	sidebarContent := container.NewBorder(navItems, container.NewPadded(navSettings), nil, nil, nil)
 	sidebar := container.NewStack(newGTRoundedSurface(gtSidebar, 20, sidebarContent))
@@ -1346,8 +1373,9 @@ func (g *GUIApp) Run() {
 			}
 
 			// Must be DevMode AND have a configured YubiKey
-			currentSettings, _ := settings.LoadSettings()
-			shouldShow := configured && currentSettings.DevMode
+			currentSettings, settingsErr := settings.LoadSettings()
+			shouldShow := settingsErr == nil && configured && (!currentSettings.InstalledNatively && currentSettings.DevMode ||
+				currentSettings.InstalledNatively && currentSettings.BinDevMode)
 
 			if shouldShow && !isPublisherVisible {
 				isPublisherVisible = true
@@ -1705,7 +1733,7 @@ func (g *GUIApp) buildSHAValidatorPanel(
 	}
 
 	shaFileEntry := widget.NewEntry()
-	shaFileEntry.SetPlaceHolder("Optional: choose a .sha/.sha256 file")
+	shaFileEntry.SetPlaceHolder("Use the configured pack manifest")
 	shaFileEntry.Disable()
 
 	selectedPackValue := newGTValueLabel("Not selected")
@@ -1767,6 +1795,11 @@ func (g *GUIApp) buildSHAValidatorPanel(
 		d.Show()
 	})
 
+	resetSHA := widget.NewButton("Use pack", func() {
+		selectedSHAPath = ""
+		shaFileEntry.SetText("")
+		engineSelect.OnChanged(engineSelect.Selected)
+	})
 	var validateBtn *widget.Button
 	validateBtn = widget.NewButtonWithIcon("Validate", theme.ConfirmIcon(), func() {
 		selectedVersion := strings.TrimSpace(engineSelect.Selected)
@@ -1794,13 +1827,19 @@ func (g *GUIApp) buildSHAValidatorPanel(
 
 		validateBtn.Disable()
 		browseSHABtn.Disable()
-		appendStatus("Validating SHA for version %s with %s", selectedVersion, manifestPath)
+		resetSHA.Disable()
+		if download := installer.DownloadForSHA(selectedSHAPath); download != "" {
+			appendStatus("Checking download %s", download)
+		} else {
+			appendStatus("Validating SHA for version %s with %s", selectedVersion, manifestPath)
+		}
 
 		go func(pack *config.PackVersion, shaPath string) {
-			report, validateErr := installer.ValidatePackSHA(pack, shaPath)
+			report, validateErr := installer.ValidateSelectedSHA(pack, shaPath)
 			fyne.Do(func() {
 				validateBtn.Enable()
 				browseSHABtn.Enable()
+				resetSHA.Enable()
 
 				if validateErr != nil {
 					appendStatus("SHA validation failed: %v", validateErr)
@@ -1808,21 +1847,25 @@ func (g *GUIApp) buildSHAValidatorPanel(
 					return
 				}
 				resultMessage := formatSHAValidationMessage(report)
+				target := report.PackVersion
+				if report.Download != "" {
+					target = report.Download
+				}
 				if report.IsValid() {
-					appendStatus("SHA validation successful for %s", report.PackVersion)
+					appendStatus("SHA validation successful for %s", target)
 					g.showInstallResult(true, resultMessage, iconRes, "", nil, "Close", func() {}, "sha validation")
 					return
 				}
-				appendStatus("SHA validation reported differences for %s", report.PackVersion)
+				appendStatus("SHA validation reported differences for %s", target)
 				g.showInstallResult(false, resultMessage, iconRes, "", nil, "Close", func() {}, "sha validation")
 			})
-		}(selectedPack, manifestPath)
+		}(selectedPack, selectedSHAPath)
 	})
 
-	infoSection := newGTCard("SHA Validation", "Compare pack files against a manifest",
+	infoSection := newGTCard("SHA Validation", "Verify pack contents or a downloaded file",
 		container.NewVBox(
 			container.NewHBox(newGTLabel("Engine version:"), engineSelect),
-			container.NewBorder(nil, nil, nil, browseSHABtn, shaFileEntry),
+			container.NewBorder(nil, nil, nil, container.NewHBox(browseSHABtn, resetSHA), shaFileEntry),
 			container.NewHBox(newGTLabel("Selected pack:"), selectedPackValue),
 			container.NewHBox(newGTLabel("Manifest:"), manifestValue),
 		),
@@ -1830,7 +1873,7 @@ func (g *GUIApp) buildSHAValidatorPanel(
 
 	actionRow := container.NewHBox(layout.NewSpacer(), validateBtn, layout.NewSpacer())
 	body := container.NewBorder(infoSection, actionRow, nil, nil,
-		container.NewCenter(widget.NewLabel("Select an engine version and optional SHA file, then click Validate.")),
+		container.NewCenter(widget.NewLabel("Keep the .sha256 file beside the download and select it.\nChoose Use pack to check the built-in manifest instead.")),
 	)
 	shaPanel = container.NewPadded(body)
 	return shaPanel
@@ -2706,9 +2749,13 @@ func formatSHAValidationMessage(report *installer.SHAValidationReport) string {
 	if report == nil {
 		return "No SHA validation report was produced."
 	}
+	scope := "Pack version: " + report.PackVersion
+	if report.Download != "" {
+		scope = "Download: " + report.Download
+	}
 	lines := []string{
-		fmt.Sprintf("Version: %s", report.PackVersion),
-		fmt.Sprintf("Manifest: %s", report.ManifestPath),
+		scope,
+		fmt.Sprintf("Checksum: %s", filepath.Base(report.ManifestPath)),
 		fmt.Sprintf("Entries: %d", report.TotalEntries),
 		fmt.Sprintf("Matched: %d", report.MatchedFiles),
 	}

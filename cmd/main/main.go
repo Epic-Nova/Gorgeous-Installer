@@ -10,6 +10,7 @@ import (
 	"gorgeous-installer/internal/buildinfo"
 	"gorgeous-installer/internal/config"
 	"gorgeous-installer/internal/installer"
+	"gorgeous-installer/internal/integrationpack"
 	"gorgeous-installer/internal/settings"
 	"gorgeous-installer/internal/ui"
 	"gorgeous-installer/internal/unreal"
@@ -35,6 +36,13 @@ type cliOptions struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "deliver" {
+		os.Exit(deliver(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "publish" {
+		attachDeliveryConsole()
+		os.Exit(publish(os.Args[2:]))
+	}
 	// Mode and CLI flags
 	cliMode := flag.Bool("cli", false, "Run in CLI mode")
 	guiMode := flag.Bool("gui", false, "Run in GUI mode")
@@ -43,10 +51,11 @@ func main() {
 	packVersion := flag.String("version", "", "Pack version to install or validate")
 	engineVersion := flag.String("engine-version", "", "Engine version used for pack selection (for install or SHA validation)")
 	installAction := flag.String("action", "", "Install action: install, update, or reinstall")
-	validateSHA := flag.Bool("validate-sha", false, "Validate pack files against a SHA manifest in CLI mode")
+	validateSHA := flag.Bool("validate-sha", false, "Validate a pack manifest or an adjacent download checksum")
 	shaFile := flag.String("sha-file", "", "Path to SHA/SHA256 manifest file")
 	sourceDir := flag.String("source-dir", "", "Path to custom source files to install instead of embedded pack")
 	installZip := flag.String("install-zip", "", "Path to downloaded plugin ZIP update")
+	integration := flag.String("integration-pack", "", "Local Integration Pack ZIP for --target-plugin, --project and --action install, check, remove or reinstall")
 	recompileOnly := flag.Bool("recompile-only", false, "Skip file installation and only run UnrealBuildTool")
 	waitForPID := flag.Int("wait-for-pid", 0, "Wait for the specified Process ID to terminate before running")
 	verifyCompat := flag.Bool("verify-compatibility", false, "Show UI for binary offset mismatch resolution and recompile plugins")
@@ -59,7 +68,33 @@ func main() {
 	installSelf := flag.Bool("install-self", false, "Install Gorgeous Installer for the current Windows user")
 	uninstallSelf := flag.Bool("uninstall-self", false, "Uninstall this user's Gorgeous Installer")
 	selfInstallDir := flag.String("self-install-dir", "", "Installation directory for --install-self or --uninstall-self")
-	flag.Parse()
+	if err := parseInstallerArguments(flag.CommandLine, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if *cliMode && *guiMode {
+		fmt.Fprintln(os.Stderr, "choose either --cli or --gui")
+		os.Exit(2)
+	}
+	if *projectPath == "" && flag.NArg() == 1 && !strings.EqualFold(filepath.Ext(flag.Arg(0)), ".zip") {
+		*projectPath = strings.TrimSpace(flag.Arg(0))
+	}
+	if *integration != "" && !*guiMode {
+		action := *installAction
+		if action == "" {
+			action = "install"
+		}
+		if *targetPlugin == "" || *projectPath == "" {
+			fmt.Fprintln(os.Stderr, "--integration-pack requires --target-plugin and --project")
+			os.Exit(2)
+		}
+		if err := integrationpack.Run(*integration, *projectPath, *targetPlugin, action); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Integration Pack %s completed for %s\n", action, *targetPlugin)
+		return
+	}
 	if *installSelf || *uninstallSelf {
 		if *installSelf && *uninstallSelf {
 			fmt.Fprintln(os.Stderr, "Choose either --install-self or --uninstall-self")
@@ -104,6 +139,17 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
 		os.Exit(1)
+	}
+	guiArchive := *integration
+	if guiArchive == "" && !*cliMode && flag.NArg() == 1 && strings.EqualFold(filepath.Ext(flag.Arg(0)), ".zip") {
+		guiArchive = flag.Arg(0)
+	}
+	if guiArchive != "" {
+		app := ui.NewGUIApp(cfg, false, 0, false, false, false, "", false)
+		app.ProjectPath = *projectPath
+		app.IntegrationArchive = guiArchive
+		app.Run()
+		return
 	}
 
 	opts := cliOptions{
@@ -365,38 +411,33 @@ func runGUIMode(cfg *config.Config, opts cliOptions) {
 }
 
 func runCLISHAValidation(cfg *config.Config, opts cliOptions) {
-	if strings.TrimSpace(opts.PackVersion) == "" && strings.TrimSpace(opts.EngineVersion) == "" {
-		fmt.Fprintln(os.Stderr, "SHA validation requires --version or --engine-version")
-		os.Exit(1)
-	}
-
-	selectedPack, err := pickPackVersion(cfg, opts.PackVersion, opts.EngineVersion)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to select pack version for SHA validation: %v\n", err)
-		os.Exit(1)
-	}
-
-	manifestPath := opts.ManifestSHA
-	if strings.TrimSpace(manifestPath) == "" {
-		resolved, found := installer.ResolvePackSHAManifestPath(selectedPack)
-		if !found || strings.TrimSpace(resolved) == "" {
-			fmt.Fprintf(os.Stderr, "No SHA manifest specified and no configured shaFile found for version %s\n", selectedPack.Version)
+	var selectedPack *config.PackVersion
+	if installer.DownloadForSHA(opts.ManifestSHA) == "" {
+		if opts.PackVersion == "" && opts.EngineVersion == "" {
+			fmt.Fprintln(os.Stderr, "Pack SHA validation requires --version or --engine-version")
 			os.Exit(1)
 		}
-
-		manifestPath = resolved
+		var err error
+		selectedPack, err = pickPackVersion(cfg, opts.PackVersion, opts.EngineVersion)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to select pack version for SHA validation: %v\n", err)
+			os.Exit(1)
+		}
 	}
 
 	fmt.Printf("Validating SHA in CLI mode\n")
-	fmt.Printf("Pack Version: %s\n", selectedPack.Version)
-	fmt.Printf("Manifest: %s\n", manifestPath)
-
-	report, err := installer.ValidatePackSHA(selectedPack, manifestPath)
+	report, err := installer.ValidateSelectedSHA(selectedPack, opts.ManifestSHA)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "SHA validation failed: %v\n", err)
 		os.Exit(1)
 	}
 
+	if report.Download != "" {
+		fmt.Printf("Download: %s\n", report.Download)
+	} else {
+		fmt.Printf("Pack Version: %s\n", report.PackVersion)
+	}
+	fmt.Printf("Manifest: %s\n", report.ManifestPath)
 	fmt.Printf("Entries: %d\n", report.TotalEntries)
 	fmt.Printf("Matched: %d\n", report.MatchedFiles)
 	fmt.Printf("Missing: %d\n", len(report.MissingFiles))

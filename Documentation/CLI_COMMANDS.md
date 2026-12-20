@@ -6,9 +6,13 @@ The Gorgeous Installer provides a robust Command Line Interface (CLI) for automa
 
 ```bash
 gorgeous-installer [flags] [project_path]
+gorgeous-installer publish [flags]
+gorgeous-installer deliver [flags]
 ```
 
 By default, the installer attempts to run in GUI mode unless specified otherwise or if executed from an environment without a display.
+
+Flags can appear before or after a positional project. For example, `gorgeous-installer --cli MyGame.uproject` and `gorgeous-installer MyGame.uproject --cli` both select CLI mode for the same project. With `--project`, supply the project path as its value. Use quotes around paths with spaces.
 
 ## Available Flags
 
@@ -46,8 +50,42 @@ Network access is off by default. Local installs, SHA validation and compilation
 These operations run before loading embedded pack configuration or initializing network access. They do not enable sign-in autostart or silently replace Windows' protected default-app choice. See [Windows workflows](Windows.md).
 
 ### SHA Validation
-- `--validate-sha`: Validates the integrity of pack files against a SHA manifest in CLI mode.
-- `--sha-file <path>`: Specifies the exact path to the `manifest.sha256` or `.txt` file to validate against.
+- `--validate-sha`: Validates selected pack files or one downloaded file in CLI mode.
+- `--sha-file <path>`: Selects a pack manifest or a download's adjacent `.sha256` sidecar.
+
+To check a standalone download, point at the sidecar beside its `.exe`, `.zip`, `.tar.gz`, `.tgz`, `.tar.xz`, `.appimage` or extensionless Gorgeous Installer executable. Both hash-only and GNU `sha256sum` sidecars are supported. Standalone checks work without an engine selection.
+
+```sh
+gorgeous-installer --offline --cli --validate-sha --sha-file "Downloads/LoadingScreensLab-Manual.zip.sha256"
+```
+
+## Prepare a Release
+
+`publish` previews and checks the local build plan by default. See [Publishing](Publishing.md) for the profile format and examples.
+
+| Flag | Effect |
+| :--- | :--- |
+| `--config <path>` | Select a JSON profile |
+| `--build` | Run the selected local jobs |
+| `--platforms Windows,Linux` | Override the target selection |
+| `--first <5.x>`, `--last <5.x>` | Override the inclusive plugin engine range |
+| `--skip-plugin` | Build only demos and examples |
+| `--plugin-only` | Build only the plugin archives |
+| `--item <name>` | Build only the named demo or example |
+| `--password-stdin` | Read one line from redirected input for a plugin build |
+
+Use a terminal for the hidden plugin ZIP password prompt and confirmation. Use `--password-stdin` with `--build` for automation.
+
+## Deliver Artifacts
+
+`deliver` validates the local files and previews their destination keys.
+
+```sh
+gorgeous-installer deliver --release "Exports/release.json"
+gorgeous-installer deliver --file "Exports/Manual.zip" --scope public-demo --plugin GorgeousLoadingscreens
+```
+
+For a single file, an adjacent `.sha256` is included when present. For `--scope system`, specify `--version`. For `--scope integration-pack`, specify `--version` and `--pack-id`. To authorize and upload, add both `--upload` and `--allow-network` and enter the PIV Slot 9C PIN at the hidden terminal prompt. `--offline` blocks uploads. The exit code is `0` on success, `1` for I/O or authorization failures and `2` for invalid flags.
 
 ### Utility
 - `--wait-for-pid <pid>`: Causes the installer to wait until the specified Process ID has terminated before starting. Very useful for updater flows where the caller must exit first.
