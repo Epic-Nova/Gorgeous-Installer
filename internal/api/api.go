@@ -9,33 +9,36 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 )
 
 var (
-	BaseURL    = "https://api.gorgeous.simsalabim.studio/api/v1"
-	IsDevMode  = false
+	BaseURL    = "https://" + apiHost + "/api/v1"
 	IsOffline  = false
-	httpClient = &http.Client{Timeout: 10 * time.Second}
+	httpClient = metadataClient(10 * time.Second)
 )
 
-// No import-time probes or TLS downgrade. Consent is checked at every request.
-type consentTransport struct{}
+// Downloads and S3 PUTs use the zero value and always require HTTPS.
+type consentTransport struct{ metadata bool }
 
-func (consentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if os.Getenv("GORGEOUS_OFFLINE") == "1" || os.Getenv("GORGEOUS_ALLOW_NETWORK") != "1" {
+func (t consentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if IsOffline || os.Getenv("GORGEOUS_OFFLINE") == "1" || os.Getenv("GORGEOUS_ALLOW_NETWORK") != "1" {
 		return nil, fmt.Errorf("Gorgeous API access is disabled; enable it explicitly")
 	}
 	if req.URL.Scheme != "https" {
 		return nil, fmt.Errorf("Gorgeous API requires HTTPS")
 	}
+	if t.metadata && LocalHTTPEnabled() {
+		return localMetadataRoundTrip(req, net.DefaultResolver.LookupIPAddr, loopbackTransport)
+	}
 	return http.DefaultTransport.RoundTrip(req)
 }
 func init() {
-	httpClient.Transport = consentTransport{}
 	http.DefaultClient = &http.Client{Timeout: 30 * time.Second, Transport: consentTransport{}}
 }
 
@@ -47,6 +50,7 @@ func GenerateSoftLicenseHash(baseHash, salt string) string {
 }
 
 type InstallerUpdateResponse struct {
+	Format           string          `json:"Format,omitempty"`
 	Delta            *InstallerDelta `json:"Delta,omitempty"`
 	DownloadToken    string          `json:"DownloadToken"`
 	SignatureEd25519 string          `json:"SignatureEd25519"`
@@ -58,25 +62,36 @@ type InstallerUpdateResponse struct {
 }
 
 func CheckInstallerUpdate(updateType string, currentVersion string) (*InstallerUpdateResponse, error) {
-	url := BaseURL + "/installer/update-check?type=" + updateType
+	query := url.Values{"type": {updateType}}
 	if currentVersion != "" {
-		url += "&current_version=" + currentVersion
+		query.Set("current_version", currentVersion)
 	}
-	resp, err := httpClient.Get(url)
+	req, err := http.NewRequest(http.MethodGet, BaseURL+"/installer/update-check?"+query.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Gorgeous-Delta", DeltaFormat)
+	req.Header.Set("Accept", "application/json")
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotAcceptable {
+		return nil, ErrInstallerUpgradeRequired
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
 	var updateResp InstallerUpdateResponse
-	if err := json.NewDecoder(resp.Body).Decode(&updateResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&updateResp); err != nil {
 		return nil, err
 	}
-
+	if err := updateResp.validateFormat(); err != nil {
+		return nil, err
+	}
 	return &updateResp, nil
 }
 
@@ -178,7 +193,7 @@ func RequestPublishChallenge(ctx context.Context, systemID string) (ChallengeRes
 	if err != nil {
 		return result, err
 	}
-	resp, err := releaseClient(10 * time.Second).Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return result, err
 	}
@@ -226,7 +241,7 @@ func PromoteSystemVersion(systemId, version, signature string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := releaseClient(30 * time.Second).Do(req)
+	resp, err := metadataClient(30 * time.Second).Do(req)
 	if err != nil {
 		return err
 	}

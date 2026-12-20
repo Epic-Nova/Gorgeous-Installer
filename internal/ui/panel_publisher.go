@@ -109,6 +109,10 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 		}
 	}
 	acceptSource := func(id, version string) bool {
+		if !filepath.IsLocal(version) || strings.ContainsAny(version, "/\\:") {
+			dialog.ShowError(fmt.Errorf("enter an Unreal Engine version or Universal"), win)
+			return false
+		}
 		if loadedManifest != nil && !strings.EqualFold(loadedManifest.ID, id) {
 			dialog.ShowError(fmt.Errorf("all sources must belong to %s", loadedManifest.ID), win)
 			return false
@@ -343,6 +347,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 				os.MkdirAll(packsDir, 0755)
 
 				zipPath := filepath.Join(tempDir, "payload.zip")
+				targetPlugin := sysID
 
 				if publishMode == "Installer Update" {
 					// Read srcDir synchronously — installerPathEntry already holds
@@ -410,7 +415,11 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 						}
 						firstPluginRoot = parent
 					}
-					actualPluginName := filepath.Base(firstPluginRoot)
+					targetPlugin = filepath.Base(firstPluginRoot)
+					// The checkout's folder name can differ from the actual plugin ID.
+					if id, _, _, err := ParsePluginInfo(firstPluginRoot); err == nil {
+						targetPlugin = id
+					}
 
 					for _, v := range versions {
 						packName := fmt.Sprintf("%s-%s", loadedManifest.ID, v.ueVer)
@@ -535,7 +544,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 					cfg := config.Config{
 						PackName:          loadedManifest.ID,
 						PackType:          "hybrid",
-						PluginName:        actualPluginName,
+						PluginName:        targetPlugin,
 						AvailableVersions: availVersions,
 					}
 					cfgData, _ := json.MarshalIndent(cfg, "", "  ")
@@ -571,7 +580,7 @@ func (g *GUIApp) buildPublisherPanel(win fyne.Window, appendStatus func(string, 
 								progress.Hide()
 							}
 							targetPluginEntry := widget.NewEntry()
-							targetPluginEntry.SetText(sysID)
+							targetPluginEntry.SetText(targetPlugin)
 							displayNameEntry := widget.NewEntry()
 							displayNameEntry.SetText(sysName)
 							descEntry := widget.NewMultiLineEntry()

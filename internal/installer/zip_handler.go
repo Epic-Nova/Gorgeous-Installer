@@ -2,7 +2,11 @@ package installer
 
 import (
 	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"gorgeous-installer/internal/config"
 	"gorgeous-installer/internal/safepath"
 	"gorgeous-installer/internal/unreal"
 )
@@ -27,15 +30,14 @@ type UpdateManifest struct {
 	Instructions []UpdateInstruction `json:"Instructions"`
 }
 
-// TODO: Introduce an incremental patching editor UI to automatically generate
-// UpdateInstructions.json for differential updates. This would allow:
-// - Visual mapping of file actions (UPDATE, DELETE, INSTALL, REPAIR)
-// - Automatic diff detection between pack versions
-// - Hotfix distribution without full pack rebuilds
-// Currently, offline publisher creates full packs; differential patches require
-// manual UpdateInstructions.json creation.
-
+// ProcessZipUpdate keeps the offline UpdateInstructions.json workflow.
 func ProcessZipUpdate(zipPath, projectPath string, pidToWait int) error {
+	return ProcessZipUpdateWithChecksum(zipPath, projectPath, pidToWait, "")
+}
+
+// ProcessZipUpdateWithChecksum verifies the exact archive after Unreal exits.
+// An empty expected digest is reserved for explicit offline instruction ZIPs.
+func ProcessZipUpdateWithChecksum(zipPath, projectPath string, pidToWait int, expectedSHA string) error {
 	if pidToWait > 0 {
 		fmt.Printf("Waiting for Unreal Editor (PID: %d) to close gracefully...\n", pidToWait)
 		if err := waitForProcessExit(pidToWait); err != nil {
@@ -49,71 +51,50 @@ func ProcessZipUpdate(zipPath, projectPath string, pidToWait int) error {
 	}
 	defer os.RemoveAll(tempDir)
 
-	if err := extractZip(zipPath, tempDir); err != nil {
+	archive, err := extractUpdateZip(zipPath, tempDir, expectedSHA)
+	if err != nil {
 		return fmt.Errorf("failed to extract zip: %w", err)
 	}
 
-	// Try to read config.json for plugin name
-	var pluginName string
-	configPath := filepath.Join(tempDir, "config.json")
-	if configData, err := os.ReadFile(configPath); err == nil {
-		var cfg config.Config
-		if json.Unmarshal(configData, &cfg) == nil && cfg.PluginName != "" {
-			pluginName = cfg.PluginName
-		}
+	pluginName := os.Getenv("GORGEOUS_UPDATE_TARGET")
+	if !safepath.PluginName(pluginName) {
+		return fmt.Errorf("select the target explicitly with --target-plugin")
 	}
-
-	// Fallback to UpdateInstructions.json if config.json not found or missing PluginName
-	if pluginName == "" {
-		manifestPath := filepath.Join(tempDir, "UpdateInstructions.json")
-		if _, err := os.Stat(manifestPath); os.IsNotExist(err) {
-			return fmt.Errorf("UpdateInstructions.json not found in zip")
-		}
-
-		manifestData, err := os.ReadFile(manifestPath)
-		if err != nil {
-			return fmt.Errorf("failed to read UpdateInstructions.json: %w", err)
-		}
-
-		var manifest UpdateManifest
-		if err := json.Unmarshal(manifestData, &manifest); err != nil {
-			return fmt.Errorf("failed to parse UpdateInstructions.json: %w", err)
-		}
-		pluginName = manifest.PluginName
-	}
-
-	// A downloaded package cannot choose a different plugin than the user selected.
-	expectedPlugin := os.Getenv("GORGEOUS_UPDATE_TARGET")
-	if !safepath.PluginName(pluginName) || expectedPlugin == "" || pluginName != expectedPlugin {
-		return fmt.Errorf("update target mismatch: select the target explicitly with --target-plugin")
-	}
-	// Resolve the plugin directory
 	version, enginePath, err := unreal.GetEngineVersionFromProject(projectPath)
 	if err != nil {
 		return fmt.Errorf("failed to locate project/engine: %w", err)
 	}
-	_ = version
-
+	manifest, err := updateManifest(tempDir, pluginName, version, expectedSHA != "")
+	if err != nil {
+		return err
+	}
 	pluginPath, err := unreal.LocatePluginByName(projectPath, enginePath, pluginName)
 	if err != nil {
 		return fmt.Errorf("failed to locate plugin %s: %w", pluginName, err)
 	}
-
-	// Read UpdateInstructions.json for update instructions
-	manifestPath := filepath.Join(tempDir, "UpdateInstructions.json")
-	manifestData, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return fmt.Errorf("failed to read UpdateInstructions.json: %w", err)
+	if err := applyUpdateFiles(tempDir, pluginPath, manifest); err != nil {
+		return err
 	}
 
-	var manifest UpdateManifest
-	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return fmt.Errorf("failed to parse UpdateInstructions.json: %w", err)
-	}
+	fmt.Println("Updates applied successfully! Initiating recompilation...")
 
-	if manifest.PluginName != "" && manifest.PluginName != pluginName {
-		return fmt.Errorf("manifest plugin mismatch")
+	clearVerifiedBinaryChecksums(projectPath, pluginName)
+
+	inst := NewInstaller(pluginPath, "", nil, "", projectPath, enginePath)
+	inst.RecompileOnly = true
+	inst.StatusLogger = func(msg string, args ...any) {
+		fmt.Printf("[Compile] "+msg+"\n", args...)
 	}
+	if err := inst.Install(); err != nil {
+		return err
+	}
+	if expectedSHA != "" {
+		cleanupUpdateArchive(projectPath, zipPath, archive)
+	}
+	return nil
+}
+
+func applyUpdateFiles(tempDir, pluginPath string, manifest UpdateManifest) error {
 	// Validate the entire transaction before making the first change.
 	for _, inst := range manifest.Instructions {
 		if _, err := safepath.Inside(pluginPath, inst.Target); err != nil {
@@ -129,7 +110,7 @@ func ProcessZipUpdate(zipPath, projectPath string, pidToWait int) error {
 			return fmt.Errorf("unknown update action %q", inst.Action)
 		}
 	}
-	fmt.Printf("Applying updates to %s at %s\n", pluginName, pluginPath)
+	fmt.Printf("Applying updates to %s at %s\n", manifest.PluginName, pluginPath)
 
 	for _, inst := range manifest.Instructions {
 		targetAbs, err := safepath.Inside(pluginPath, inst.Target)
@@ -160,19 +141,13 @@ func ProcessZipUpdate(zipPath, projectPath string, pidToWait int) error {
 		}
 	}
 
-	fmt.Println("Updates applied successfully! Initiating recompilation...")
-
-	clearVerifiedBinaryChecksums(projectPath, pluginName)
-
-	inst := NewInstaller(pluginPath, "", nil, "", projectPath, enginePath)
-	inst.RecompileOnly = true
-	inst.StatusLogger = func(msg string, args ...any) {
-		fmt.Printf("[Compile] "+msg+"\n", args...)
-	}
-	return inst.Install()
+	return nil
 }
 
 func clearVerifiedBinaryChecksums(projectPath, pluginName string) {
+	if strings.EqualFold(filepath.Ext(projectPath), ".uproject") {
+		projectPath = filepath.Dir(projectPath)
+	}
 	persistentDataPath := filepath.Join(projectPath, "Saved", "GorgeousThings", "GorgeousPersistentData.json")
 	data, err := os.ReadFile(persistentDataPath)
 	if err != nil {
@@ -213,12 +188,52 @@ func waitForProcessExit(pid int) error {
 }
 
 func extractZip(src, dest string) error {
-	r, err := zip.OpenReader(src)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
+	_, err := extractUpdateZip(src, dest, "")
+	return err
+}
 
+func extractUpdateZip(src, dest, expectedSHA string) (os.FileInfo, error) {
+	file, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("update must be a regular ZIP file")
+	}
+	if expectedSHA != "" {
+		expected, err := hex.DecodeString(expectedSHA)
+		if err != nil || len(expected) != sha256.Size {
+			return nil, fmt.Errorf("invalid expected update SHA-256")
+		}
+		h := sha256.New()
+		if _, err := io.CopyN(h, file, info.Size()); err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(h.Sum(nil), expected) {
+			return nil, fmt.Errorf("update ZIP SHA-256 mismatch")
+		}
+	}
+	// zip.NewReader reads this same file descriptor via ReadAt. A replacement
+	// at the original path during verification cannot change the archive read.
+	reader, err := zip.NewReader(file, info.Size())
+	if err != nil {
+		return nil, err
+	}
+	if err := extractUpdateEntries(reader, dest); err != nil {
+		return nil, err
+	}
+	if after, err := file.Stat(); err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		return nil, fmt.Errorf("update ZIP changed during extraction")
+	}
+	return info, nil
+}
+
+func extractUpdateEntries(r *zip.Reader, dest string) error {
 	for _, f := range r.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("archive symlinks forbidden")
@@ -240,15 +255,17 @@ func extractZip(src, dest string) error {
 		}
 
 		if f.FileInfo().IsDir() {
-			os.MkdirAll(fpath, os.ModePerm)
+			if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
+				return err
+			}
 			continue
 		}
 
-		if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
 			return err
 		}
 
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			return err
 		}
@@ -260,10 +277,7 @@ func extractZip(src, dest string) error {
 		}
 
 		_, err = io.Copy(outFile, rc)
-		outFile.Close()
-		rc.Close()
-
-		if err != nil {
+		if err := errors.Join(err, outFile.Close(), rc.Close()); err != nil {
 			return err
 		}
 	}

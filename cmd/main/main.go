@@ -26,6 +26,7 @@ type cliOptions struct {
 	ManifestSHA         string
 	SourceDir           string
 	InstallZip          string
+	ExpectedSHA256      string
 	RecompileOnly       bool
 	WaitForPID          int
 	ReopenProject       bool
@@ -36,6 +37,9 @@ type cliOptions struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "prepare-update" {
+		os.Exit(prepareUpdate(os.Args[2:], os.Stdin, os.Stdout))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "deliver" {
 		os.Exit(deliver(os.Args[2:]))
 	}
@@ -55,6 +59,7 @@ func main() {
 	shaFile := flag.String("sha-file", "", "Path to SHA/SHA256 manifest file")
 	sourceDir := flag.String("source-dir", "", "Path to custom source files to install instead of embedded pack")
 	installZip := flag.String("install-zip", "", "Path to downloaded plugin ZIP update")
+	expectedSHA256 := flag.String("expected-sha256", "", "Exact SHA-256 of the update ZIP to verify after the editor exits")
 	integration := flag.String("integration-pack", "", "Local Integration Pack ZIP for --target-plugin, --project and --action install, check, remove or reinstall")
 	recompileOnly := flag.Bool("recompile-only", false, "Skip file installation and only run UnrealBuildTool")
 	waitForPID := flag.Int("wait-for-pid", 0, "Wait for the specified Process ID to terminate before running")
@@ -74,6 +79,14 @@ func main() {
 	}
 	if *cliMode && *guiMode {
 		fmt.Fprintln(os.Stderr, "choose either --cli or --gui")
+		os.Exit(2)
+	}
+	if *expectedSHA256 != "" && strings.TrimSpace(*installZip) == "" {
+		fmt.Fprintln(os.Stderr, "--expected-sha256 requires --install-zip")
+		os.Exit(2)
+	}
+	if *installZip != "" && (*integration != "" || *verifyCompat || *recompileOnly || *regenerateProject || *installSelf || *uninstallSelf || (flag.NArg() == 1 && strings.EqualFold(filepath.Ext(flag.Arg(0)), ".zip"))) {
+		fmt.Fprintln(os.Stderr, "--install-zip cannot be combined with a second install or project operation")
 		os.Exit(2)
 	}
 	if *projectPath == "" && flag.NArg() == 1 && !strings.EqualFold(filepath.Ext(flag.Arg(0)), ".zip") {
@@ -162,6 +175,7 @@ func main() {
 		ManifestSHA:         strings.TrimSpace(*shaFile),
 		SourceDir:           strings.TrimSpace(*sourceDir),
 		InstallZip:          strings.TrimSpace(*installZip),
+		ExpectedSHA256:      *expectedSHA256,
 		RecompileOnly:       *recompileOnly,
 		WaitForPID:          *waitForPID,
 		ReopenProject:       *reopenProject,
@@ -174,7 +188,7 @@ func main() {
 		opts.ProjectPath = strings.TrimSpace(flag.Arg(0))
 	}
 
-	if opts.ProjectPath != "" && !config.IsExamplePack(cfg.PackType) && !config.IsExamplePack(opts.PackType) {
+	if opts.InstallZip == "" && opts.ProjectPath != "" && !config.IsExamplePack(cfg.PackType) && !config.IsExamplePack(opts.PackType) {
 		unreal.RecreateMissingManifests(opts.ProjectPath)
 	}
 
@@ -213,7 +227,7 @@ func main() {
 	}
 
 	// Double-click or open-with behavior: if the only arg is a .uproject file
-	if opts.ProjectPath != "" && strings.HasSuffix(strings.ToLower(opts.ProjectPath), ".uproject") &&
+	if opts.InstallZip == "" && opts.ProjectPath != "" && strings.HasSuffix(strings.ToLower(opts.ProjectPath), ".uproject") &&
 		!config.IsExamplePack(cfg.PackType) && opts.PackType == "" && opts.InstallAction == "" && !opts.RecompileOnly && !opts.VerifyCompatibility {
 
 		if unreal.CheckProjectBinaries(opts.ProjectPath) {
@@ -243,7 +257,7 @@ func runCLIMode(cfg *config.Config, opts cliOptions) {
 
 	if opts.InstallZip != "" {
 		fmt.Printf("Extracting and applying update from %s...\n", opts.InstallZip)
-		if err := installer.ProcessZipUpdate(opts.InstallZip, opts.ProjectPath, opts.WaitForPID); err != nil {
+		if err := installer.ProcessZipUpdateWithChecksum(opts.InstallZip, opts.ProjectPath, opts.WaitForPID, opts.ExpectedSHA256); err != nil {
 			fmt.Fprintf(os.Stderr, "Update failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -407,6 +421,7 @@ func runGUIMode(cfg *config.Config, opts cliOptions) {
 	fmt.Println("Starting installer in GUI mode...")
 	app := ui.NewGUIApp(cfg, opts.RecompileOnly, opts.WaitForPID, opts.ReopenProject, opts.AutoBuildProject, opts.VerifyCompatibility, opts.InstallZip, opts.RegenerateProject)
 	app.ProjectPath = opts.ProjectPath
+	app.ExpectedSHA256 = opts.ExpectedSHA256
 	app.Run()
 }
 

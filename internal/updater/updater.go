@@ -2,11 +2,8 @@ package updater
 
 import (
 	"archive/zip"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,16 +17,23 @@ import (
 
 // CheckForUpdates fetches the latest installer version from the API.
 func CheckForUpdates(currentVersion string, installedNatively bool) (string, bool) {
+	version, available, _ := CheckForUpdatesWithError(currentVersion, installedNatively)
+	return version, available
+}
+
+// CheckForUpdatesWithError lets Settings surface an unsupported update format
+// while the background check stays quiet on network and protocol errors.
+func CheckForUpdatesWithError(currentVersion string, installedNatively bool) (string, bool, error) {
 	updateType := "source"
 	if installedNatively {
 		updateType = "bin"
 	}
 	resp, err := api.CheckInstallerUpdate(updateType, currentVersion)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	if !resp.UpdateAvailable {
-		return "", false
+		return "", false, nil
 	}
 
 	// Normalise both version strings the same way before any comparison.
@@ -40,13 +44,13 @@ func CheckForUpdates(currentVersion string, installedNatively bool) (string, boo
 	// This is the primary guard — catches exact matches including non-semver
 	// names like "Dev" that both sides share after stripping the v prefix.
 	if cleanCurrent == cleanLatest {
-		return "", false
+		return "", false, nil
 	}
 	if order, ok := CompareReleaseVersions(cleanLatest, cleanCurrent); ok {
 		if order > 0 {
-			return resp.LatestVersion, true
+			return resp.LatestVersion, true, nil
 		}
-		return "", false
+		return "", false, nil
 	}
 
 	systemId := "GorgeousInstaller-Source"
@@ -71,16 +75,16 @@ func CheckForUpdates(currentVersion string, installedNatively bool) (string, boo
 				}
 			}
 			// System found but current version not in its list — treat as outdated.
-			return resp.LatestVersion, true
+			return resp.LatestVersion, true, nil
 		}
 	}
 
 legacyNamedVersions:
 	// Valid numeric/prerelease pairs were compared above; retain existing named-release behavior.
 	if ParseVersion(resp.LatestVersion) > ParseVersion(currentVersion) {
-		return resp.LatestVersion, true
+		return resp.LatestVersion, true, nil
 	}
-	return "", false
+	return "", false, nil
 }
 
 // ParseVersion is the legacy display helper; update ordering uses CompareReleaseVersions.
@@ -94,7 +98,7 @@ func ParseVersion(v string) int {
 	return result
 }
 
-// PerformUpdate downloads the new payload ZIP and applies it based on installation type.
+// PerformUpdate obtains a verified ZIP directly or reconstructs it locally.
 func PerformUpdate(binPath string, installedNatively bool) error {
 	updateType := "source"
 	if installedNatively {
@@ -102,14 +106,15 @@ func PerformUpdate(binPath string, installedNatively bool) error {
 	}
 
 	resp, err := api.CheckInstallerUpdate(updateType, "")
-	if err != nil || !resp.UpdateAvailable {
-		return fmt.Errorf("could not retrieve update info: %v", err)
+	if err != nil {
+		return fmt.Errorf("could not retrieve update info: %w", err)
+	}
+	if !resp.UpdateAvailable {
+		return fmt.Errorf("no installer update available")
 	}
 
-	parsedURL, err := url.Parse(resp.DownloadUrl)
-	checksum, checksumErr := hex.DecodeString(resp.ChecksumSha256)
-	if err != nil || parsedURL.Scheme != "https" || parsedURL.Host == "" || parsedURL.User != nil || checksumErr != nil || len(checksum) != sha256.Size {
-		return fmt.Errorf("update missing authenticated SHA-256 or HTTPS URL")
+	if _, err := verifiedURL(resp.DownloadUrl); err != nil {
+		return err
 	}
 
 	if resp.DownloadToken != resp.DownloadUrl {

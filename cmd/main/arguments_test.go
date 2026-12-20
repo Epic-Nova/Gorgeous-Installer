@@ -4,8 +4,34 @@ import (
 	"flag"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestExpectedUpdateDigest(t *testing.T) {
+	digest := strings.Repeat("aB", 32)
+	for _, tt := range []struct {
+		args  []string
+		valid bool
+	}{
+		{[]string{"--cli", "--expected-sha256", digest, "--install-zip", "payload.zip"}, true},
+		{[]string{"--gui", "--install-zip", "payload.zip", "--expected-sha256=" + digest}, true},
+		{[]string{"--expected-sha256="}, false},
+		{[]string{"--expected-sha256", strings.Repeat("g", 64)}, false},
+		{[]string{"--expected-sha256", digest[1:]}, false},
+		{[]string{"--expected-sha256", digest, "--expected-sha256", digest}, false},
+	} {
+		flags := flag.NewFlagSet("installer", flag.ContinueOnError)
+		flags.Bool("cli", false, "")
+		flags.Bool("gui", false, "")
+		flags.String("install-zip", "", "")
+		expected := flags.String("expected-sha256", "", "")
+		err := parseInstallerArguments(flags, tt.args)
+		if (err == nil) != tt.valid || tt.valid && *expected != digest {
+			t.Errorf("args %v: digest %q, err %v", tt.args, *expected, err)
+		}
+	}
+}
 
 func TestInstallerArgumentOrder(t *testing.T) {
 	const project = "C:/Project With Spaces/Story.uproject"

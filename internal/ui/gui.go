@@ -345,6 +345,7 @@ type GUIApp struct {
 	IntegrationArchive string
 	installSucceeded   bool
 	installZipPath     string
+	ExpectedSHA256     string
 	RegenerateProject  bool
 
 	win         fyne.Window
@@ -437,6 +438,16 @@ func (g *GUIApp) isPackless() bool {
 
 // Run starts the Gorgeous Installer GUI.
 func (g *GUIApp) Run() {
+	// Choose the saved API routing before constructing panels that query for updates.
+	appSettings, loadErr := settings.LoadSettings()
+	if loadErr != nil {
+		appSettings = settings.DefaultSettings()
+	}
+	isDev := publisheraccess.Enabled(appSettings)
+	api.ConfigureLocalHTTP(isDev, appSettings.ForceHTTP)
+	if os.Getenv("GORGEOUS_ALLOW_NETWORK") == "" && appSettings.AllowNetwork {
+		os.Setenv("GORGEOUS_ALLOW_NETWORK", "1")
+	}
 	application := app.NewWithID("com.gorgeouscore.installer")
 	iconRes := loadIconResource()
 	if iconRes != nil {
@@ -895,6 +906,10 @@ func (g *GUIApp) Run() {
 
 	// ── Install flow (wired to actionBtn.onTap) ───────────────────────────────
 	doInstall := func() {
+		if g.installZipPath != "" {
+			// The dedicated project task handles PID waiting and ZIP verification.
+			return
+		}
 		if projectPath == "" && g.config.PackType == "project-example" {
 			g.showAnimatedDialog("Error", "please select an empty destination folder first", true)
 			return
@@ -1100,7 +1115,11 @@ func (g *GUIApp) Run() {
 			prepare.cancel()
 		}
 	})
-	panelObjs[panelSettings] = g.buildSettingsPanel(win, appendStatus)
+	if loadErr != nil {
+		appendStatus("Failed to load settings: %v", loadErr)
+	}
+	settingsPanel, networkCheck := g.buildSettingsPanel(win, appendStatus, appSettings)
+	panelObjs[panelSettings] = settingsPanel
 	initialPanel := panelInstaller
 	archive := g.IntegrationArchive
 	if archive == "" && g.ProjectPath == "" && !g.recompileOnly && !g.VerifyCompat && !g.AutoBuildProject && g.installZipPath == "" {
@@ -1275,48 +1294,28 @@ func (g *GUIApp) Run() {
 			time.AfterFunc(800*time.Millisecond, func() {
 				fyne.Do(func() { actionBtn.Trigger() })
 			})
-		} else if g.installZipPath != "" {
-			time.AfterFunc(800*time.Millisecond, func() {
-				fyne.Do(func() { actionBtn.Trigger() })
-			})
 		}
 	}
 
-	appSettings, _ := settings.LoadSettings()
-	if os.Getenv("GORGEOUS_ALLOW_NETWORK") == "" && appSettings.AllowNetwork {
-		os.Setenv("GORGEOUS_ALLOW_NETWORK", "1")
-	}
 	if !appSettings.NetworkConsentDecided && os.Getenv("GORGEOUS_ALLOW_NETWORK") != "1" && os.Getenv("GORGEOUS_OFFLINE") != "1" {
 		privacyURL, _ := url.Parse("https://epicnova.net/legal/privacy-policy/long")
-		content := container.NewVBox(widget.NewLabel("Allow HTTPS API access for news, catalog and updates?"), widget.NewHyperlink("Privacy policy", privacyURL))
+		content := container.NewVBox(widget.NewLabel("Allow Gorgeous API access for news, catalog and updates?"), widget.NewHyperlink("Privacy policy", privacyURL))
 		dialog.ShowCustomConfirm("Gorgeous API access", "Allow", "Stay offline", content, func(allow bool) {
-			appSettings.AllowNetwork = allow
-			appSettings.NetworkConsentDecided = true
-			if allow {
-				os.Setenv("GORGEOUS_ALLOW_NETWORK", "1")
+			if networkCheck.Checked == allow {
+				networkCheck.OnChanged(allow)
 			} else {
-				os.Unsetenv("GORGEOUS_ALLOW_NETWORK")
+				networkCheck.SetChecked(allow)
 			}
-			_ = settings.SaveSettings(appSettings)
 		}, g.win)
 	}
 
-	// Determine DevMode based on context
-	isDev := appSettings.DevMode
-	if appSettings.InstalledNatively {
-		isDev = appSettings.BinDevMode
-	}
-
-	// Production API access never downgrades transport security.
-	api.BaseURL = "https://api.gorgeous.simsalabim.studio/api/v1"
-	api.IsDevMode = isDev
-
 	// The source bin should never get updates when in dev mode
-	skipUpdateCheck := isDev && !appSettings.InstalledNatively
+	nativeInstall := appSettings.InstalledNatively
+	skipUpdateCheck := isDev && !nativeInstall
 	if !skipUpdateCheck {
 		go func() {
 			time.Sleep(2 * time.Second) // Wait for boot anim
-			newVer, ok := updater.CheckForUpdates(buildinfo.Version, appSettings.InstalledNatively)
+			newVer, ok := updater.CheckForUpdates(buildinfo.Version, nativeInstall)
 			if ok {
 				fyne.Do(func() {
 					g.showUpdateToast(newVer, func() {
@@ -1334,7 +1333,7 @@ func (g *GUIApp) Run() {
 				g.showOfflineToast()
 			})
 		}()
-	} else if api.IsDevMode {
+	} else if isDev {
 		go func() {
 			time.Sleep(4 * time.Second) // Stagger slightly after boot anim
 			fyne.Do(func() {
@@ -2879,7 +2878,11 @@ func (g *GUIApp) showDevModeToast() {
 	title.TextStyle = fyne.TextStyle{Bold: true}
 	title.TextSize = 14
 
-	msg := canvas.NewText("Operating in HTTP is dangerous.", gtTextSecondary)
+	message := "API connections use HTTPS."
+	if api.LocalHTTPEnabled() {
+		message = "Local API on port 8080. Downloads use HTTPS."
+	}
+	msg := canvas.NewText(message, gtTextSecondary)
 	msg.TextSize = 12
 
 	textCol := container.NewVBox(title, msg)
@@ -3421,7 +3424,7 @@ func (g *GUIApp) showProjectTaskModal(projectPath string, pName string, taskType
 		var err error
 		if taskType == ProjectTaskInstallZip {
 			logFn("Installing update from zip...")
-			err = installer.ProcessZipUpdate(g.installZipPath, projectPath, g.waitForPID)
+			err = installer.ProcessZipUpdateWithChecksum(g.installZipPath, projectPath, g.waitForPID, g.ExpectedSHA256)
 		} else if taskType == ProjectTaskAutoLaunch || taskType == ProjectTaskVerifyCompat || taskType == ProjectTaskGenerate {
 			logFn("Generating project files for %s...", pName)
 			err = unreal.GenerateProjectFiles(cancelCtx, projectPath, logFn)

@@ -25,6 +25,9 @@ func TestUpdateCheckUsesVersionComponents(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
+				if r.Header.Get("X-Gorgeous-Delta") != "GTD1" || r.URL.Query().Get("type") != "bin" || r.URL.Query().Get("current_version") != tc.current {
+					t.Error("missing binary update capability or wrong installed version")
+				}
 				_ = json.NewEncoder(w).Encode(api.InstallerUpdateResponse{UpdateAvailable: true, LatestVersion: tc.latest})
 			}))
 			defer server.Close()

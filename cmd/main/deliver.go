@@ -12,7 +12,9 @@ import (
 
 	"golang.org/x/term"
 	"gorgeous-installer/internal/api"
+	"gorgeous-installer/internal/publisheraccess"
 	"gorgeous-installer/internal/publishing"
+	"gorgeous-installer/internal/settings"
 )
 
 type deliveryOptions struct {
@@ -29,6 +31,12 @@ var attachDeliveryConsole = func() {}
 
 func deliver(args []string) int {
 	attachDeliveryConsole()
+	cfg, err := settings.LoadSettings()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Cannot read API preferences:", err)
+		return 1
+	}
+	api.ConfigureLocalHTTP(publisheraccess.Enabled(cfg), cfg.ForceHTTP)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var sign deliverySigner
@@ -234,7 +242,7 @@ func runDelivery(ctx context.Context, args []string, out, diagnostic io.Writer, 
 	flags.StringVar(&opt.version, "version", "", "Registry version or private upload version")
 	flags.StringVar(&opt.pack, "pack-id", "", "Integration pack identifier")
 	flags.BoolVar(&opt.upload, "upload", false, "Upload the previewed files using the publisher PIV key")
-	flags.BoolVar(&opt.allowNetwork, "allow-network", false, "Allow HTTPS for this invocation")
+	flags.BoolVar(&opt.allowNetwork, "allow-network", false, "Allow API access and HTTPS uploads for this invocation")
 	flags.BoolVar(&opt.offline, "offline", false, "Block all network requests")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

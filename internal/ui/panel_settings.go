@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"errors"
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
@@ -10,7 +11,9 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
+	"gorgeous-installer/internal/api"
 	"gorgeous-installer/internal/buildinfo"
+	"gorgeous-installer/internal/publisheraccess"
 	"gorgeous-installer/internal/settings"
 	"gorgeous-installer/internal/updater"
 	"net/url"
@@ -21,14 +24,18 @@ import (
 	"time"
 )
 
-func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, ...any)) fyne.CanvasObject {
-	appSettings, err := settings.LoadSettings()
-	if err != nil {
-		appendStatus("Failed to load settings: %v", err)
-		appSettings = settings.DefaultSettings()
+func saveInstallerPreferences(s *settings.AppSettings) error {
+	if err := settings.SaveSettings(s); err != nil {
+		return err
 	}
+	api.ConfigureLocalHTTP(publisheraccess.Enabled(s), s.ForceHTTP)
+	return nil
+}
 
-	networkCheck := widget.NewCheck("Allow Gorgeous API access (news, catalog, updates)", func(allowed bool) {
+func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, ...any), appSettings *settings.AppSettings) (fyne.CanvasObject, *widget.Check) {
+	networkCheck := widget.NewCheck("Allow Gorgeous API access (news, catalog, updates)", nil)
+	networkCheck.SetChecked(appSettings.AllowNetwork)
+	networkCheck.OnChanged = func(allowed bool) {
 		appSettings.AllowNetwork = allowed
 		appSettings.NetworkConsentDecided = true
 		if allowed {
@@ -36,9 +43,17 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 		} else {
 			os.Unsetenv("GORGEOUS_ALLOW_NETWORK")
 		}
-		_ = settings.SaveSettings(appSettings)
-	})
-	networkCheck.SetChecked(appSettings.AllowNetwork)
+		// Consent is immediate. Do not commit unrelated pending developer settings.
+		persisted, err := settings.LoadSettings()
+		if err == nil {
+			persisted.AllowNetwork = allowed
+			persisted.NetworkConsentDecided = true
+			err = settings.SaveSettings(persisted)
+		}
+		if err != nil {
+			appendStatus("Could not save network consent: %v", err)
+		}
+	}
 	privacyURL, _ := url.Parse("https://epicnova.net/legal/privacy-policy/long")
 	networkSection := newGTCard("Network and privacy", "Consent is stored for this user; --offline overrides it", container.NewVBox(networkCheck, widget.NewHyperlink("Privacy policy", privacyURL)))
 
@@ -173,22 +188,14 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 	)
 
 	// Developer Section
-	// Determine context
-	isDev := appSettings.DevMode
-	if appSettings.InstalledNatively {
-		isDev = appSettings.BinDevMode
-	}
-
-	// Legacy preference is ignored: production connections always require TLS.
-	appSettings.ForceHTTP = false
-	forceHttpCheck := widget.NewCheck("HTTPS is required", nil)
-	forceHttpCheck.SetChecked(true)
-	forceHttpCheck.Disable()
-	forceHttpCheck.Hide()
+	isDev := publisheraccess.Enabled(appSettings)
+	forceHttpCheck := widget.NewCheck("Use local HTTP API (port 8080)", func(checked bool) {
+		appSettings.ForceHTTP = checked
+	})
+	forceHttpCheck.SetChecked(appSettings.ForceHTTP)
 
 	updateDevUI := func() {
-		anyDev := appSettings.DevMode || appSettings.BinDevMode
-		if anyDev {
+		if publisheraccess.Enabled(appSettings) {
 			forceHttpCheck.Show()
 		} else {
 			forceHttpCheck.Hide()
@@ -206,9 +213,10 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 		updateDevUI()
 	})
 	binDevModeCheck.SetChecked(appSettings.BinDevMode)
+	updateDevUI()
 
 	devHelpBtn := widget.NewButtonWithIcon("", theme.QuestionIcon(), func() {
-		g.showAnimatedDialog("Developer Mode", "Save Developer Mode and connect a YubiKey with a PIV signing certificate to unlock Publisher and Prepare. API connections require HTTPS and separate network consent.\n\nWhen enabled on a local codebase, Installer Source Updates are disabled to prevent overwriting your local edits.", false)
+		g.showAnimatedDialog("Developer Mode", "Save Developer Mode and connect a YubiKey with a PIV signing certificate to unlock Publisher and Prepare. Network access requires separate consent.\n\nFor local API testing, map api.gorgeous.simsalabim.studio to 127.0.0.1 and start the API on port 8080. Enable local HTTP for the current installation and save. Uploads and downloads still require HTTPS.\n\nSource developer mode disables Installer Source Updates to protect local edits.", false)
 	})
 
 	devVBox := container.NewVBox(
@@ -225,8 +233,11 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 	var updateSection fyne.CanvasObject
 	skipUpdateCheck := isDev && !appSettings.InstalledNatively
 	if !skipUpdateCheck {
-		newVer, ok := updater.CheckForUpdates(buildinfo.Version, appSettings.InstalledNatively)
-		if ok {
+		newVer, ok, checkErr := updater.CheckForUpdatesWithError(buildinfo.Version, appSettings.InstalledNatively)
+		if errors.Is(checkErr, api.ErrInstallerUpgradeRequired) {
+			updateSection = newGTCard("Installer upgrade required", "This release uses a newer update format.",
+				releaseText("Install the latest Gorgeous Installer manually, then try again."))
+		} else if ok {
 			// Prevent double-v prefix (API already returns e.g. "vDev" or "v1.2.0")
 			displayVer := newVer
 			if !strings.HasPrefix(strings.ToLower(displayVer), "v") {
@@ -291,7 +302,7 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 			// Continue saving settings anyway so the user's changes to path/etc aren't lost
 		}
 
-		if err := settings.SaveSettings(appSettings); err != nil {
+		if err := saveInstallerPreferences(appSettings); err != nil {
 			g.showAnimatedDialog("Error", err.Error(), true)
 			appendStatus("Failed to save settings: %v", err)
 			return
@@ -309,5 +320,5 @@ func (g *GUIApp) buildSettingsPanel(win fyne.Window, appendStatus func(string, .
 		container.NewHBox(layout.NewSpacer(), container.NewGridWrap(fyne.NewSize(200, 50), saveBtn)),
 	)
 
-	return container.NewPadded(container.NewScroll(content))
+	return container.NewPadded(container.NewScroll(content)), networkCheck
 }

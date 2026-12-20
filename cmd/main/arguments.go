@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 func parseInstallerArguments(flags *flag.FlagSet, args []string) error {
 	var options, positional []string
 	var pendingProject, namedProject bool
+	var checksumSet bool
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -25,6 +28,12 @@ func parseInstallerArguments(flags *flag.FlagSet, args []string) error {
 
 		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
 		option := flags.Lookup(name)
+		if name == "expected-sha256" {
+			if checksumSet {
+				return fmt.Errorf("--expected-sha256 may be supplied only once")
+			}
+			checksumSet = true
+		}
 		if name == "project" {
 			if namedProject {
 				return fmt.Errorf("--project may be supplied only once")
@@ -66,7 +75,16 @@ func parseInstallerArguments(flags *flag.FlagSet, args []string) error {
 		return fmt.Errorf("expected a single project or archive path, got an extra argument %q", positional[len(positional)-1])
 	}
 	options = append(options, "--")
-	return flags.Parse(append(options, positional...))
+	if err := flags.Parse(append(options, positional...)); err != nil {
+		return err
+	}
+	if checksumSet {
+		digest, err := hex.DecodeString(flags.Lookup("expected-sha256").Value.String())
+		if err != nil || len(digest) != sha256.Size {
+			return fmt.Errorf("--expected-sha256 requires exactly 64 hexadecimal characters")
+		}
+	}
+	return nil
 }
 
 func isNamedOption(flags *flag.FlagSet, arg string) bool {

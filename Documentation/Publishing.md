@@ -2,6 +2,14 @@
 
 Use Gorgeous Installer to build a local release from a JSON profile, verify its files and deliver the selected artifacts. Enable developer mode for the active installation and connect the publisher YubiKey with a PIV signing certificate in slot 9C. Open **Publisher → Prepare Plugin for Publishing** to review the plan, build the release and cancel a running build. An existing profile can supply defaults after unlocking. The CLI uses the same developer mode and key requirement for `publish`, including preflight.
 
+## Test against a local API
+
+For the installed Windows application, open **Settings → Developer Settings**. Enable **Enable Developer Mode (Standalone Installer)** and **Use local HTTP API (port 8080)**, then save. For a build running from a plugin checkout use the plugin source developer setting. Keep network consent enabled separately.
+
+Map `api.gorgeous.simsalabim.studio` to `127.0.0.1` and serve the local API on port `8080`. The client checks that the hostname resolves only to loopback addresses and sends API metadata directly to the local port. An invalid mapping stops the request. Disable local HTTP to return to the production API.
+
+**Sign and upload** can still publish to real S3 storage if the local API issues live upload links. The HTTP setting only changes API metadata requests. S3 uploads and signed update downloads require HTTPS.
+
 ## Set up the profile
 
 Place a `GorgeousPublish.json` beside your workspace. Relative paths resolve from the profile's directory. The Installer searches the path set in `GORGEOUS_PUBLISH_PROFILE`, then the current directory, then the directory containing the executable. Use `--config` to select a different profile explicitly.
@@ -150,6 +158,10 @@ Open **Publisher → Updates → Build from source → Publish an update**. Leav
 
 Every patch uses one complete base. You can skip intermediate releases. To start a new base, select **Force full ZIP** and publish a fresh version. A failed verification leaves the patch unpublished. Check the version in **Update service** before retrying an interrupted upload.
 
-The installer can use the cached base for self-updates. Older clients and Unreal Editor can still request the complete verified ZIP. The first download on a new machine can include both the base and patch. Clearing `GorgeousInstaller/deltas` in your user cache removes these local copies, including publisher ZIPs that may contain private source code.
+For a patch release, clients must support `GTD1`. The Installer advertises this with `X-Gorgeous-Delta: GTD1` during its update check. The signed `delta.json` URL identifies the release. The Installer downloads the signed patch directly from S3 and reconstructs the ZIP locally. If the cached base is missing or damaged, it also downloads the signed base from S3. Without access to a user cache, it can still complete the update in temporary storage.
+
+An invalid signature, damaged patch or incorrect reconstructed ZIP stops the update. The service does not provide a complete ZIP for a patch release. HTTP 406 means the client needs a manual upgrade before it can apply this release. Releases published as complete ZIPs still download normally.
+
+Clearing `GorgeousInstaller/deltas` in your user cache removes the local copies, including publisher ZIPs that may contain private source code.
 
 This applies to the update service. **Deliver files**, artifact registry uploads and public downloads, including encrypted plugin exports, continue to use complete files.

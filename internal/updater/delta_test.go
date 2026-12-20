@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -96,16 +97,25 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 	}{
 		{"cached", []string{"/patch"}, false},
 		{"cold", []string{"/base", "/patch"}, false},
+		{"no user cache", []string{"/base", "/patch"}, false},
 		{"bad cache", []string{"/base", "/patch"}, false},
-		{"bad patch", []string{"/patch", "/full"}, false},
-		{"bad base", []string{"/base", "/full"}, false},
-		{"bad patch signature", []string{"/full"}, false},
-		{"bad base signature", []string{"/full"}, false},
-		{"bad patch size", []string{"/patch", "/full"}, false},
-		{"wrong target size", []string{"/patch", "/full"}, false},
-		{"invalid full signature", nil, true},
-		{"broken fallback", []string{"/patch", "/full"}, true},
-		{"legacy", []string{"/full"}, false},
+		{"bad patch", []string{"/patch"}, true},
+		{"bad base", []string{"/base"}, true},
+		{"bad patch signature", nil, true},
+		{"bad base signature", nil, true},
+		{"bad cached base signature", nil, true},
+		{"bad patch size", []string{"/patch"}, true},
+		{"wrong target size", []string{"/patch"}, true},
+		{"invalid target signature", nil, true},
+		{"wrong identity", nil, true},
+		{"missing format", nil, true},
+		{"unsupported format", nil, true},
+		{"missing metadata", nil, true},
+		{"stripped format and metadata", nil, true},
+		{"insecure base URL", nil, true},
+		{"redirected patch", []string{"/patch"}, true},
+		{"upgrade required", nil, true},
+		{"full", []string{"/full"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateUpdateCache(t)
@@ -114,7 +124,14 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch tc.name {
-			case "cold", "bad base", "bad base signature", "legacy":
+			case "no user cache":
+				for _, key := range []string{"LOCALAPPDATA", "HOME", "XDG_CACHE_HOME"} {
+					t.Setenv(key, "")
+				}
+				if _, err := deltacache.Path("updater", "source"); err == nil {
+					t.Fatal("expected unavailable user cache")
+				}
+			case "cold", "bad base", "bad base signature", "full":
 			default:
 				if err := deltacache.Save(cache, a, digest(base)); err != nil {
 					t.Fatal(err)
@@ -130,15 +147,28 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 			var server *httptest.Server
 			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/installer/update-check" {
+					if r.Header.Get("X-Gorgeous-Delta") != "GTD1" || r.URL.Query().Get("type") != "source" {
+						t.Error("missing GTD1 source capability")
+					}
+					if tc.name == "upgrade required" {
+						w.WriteHeader(http.StatusNotAcceptable)
+						return
+					}
 					u := server.URL
 					d := &api.InstallerDelta{
 						BaseSha256: digest(base), BaseUrl: u + "/base", BaseSignatureEd25519: sign(u+"/base", digest(base)),
 						PatchSha256: digest(patch), PatchUrl: u + "/patch", SignatureEd25519: sign(u+"/patch", digest(patch)),
 						TargetSize: int64(len(target)), PatchSize: int64(len(patch)),
 					}
-					sig := sign(u+"/full", digest(target))
+					format := api.DeltaFormat
+					identity := u + "/releases/2/delta.json?signature=identity"
+					if tc.name == "full" {
+						identity = u + "/full"
+					}
+					sig := sign(identity, digest(target))
+					token := identity
 					switch tc.name {
-					case "bad base signature":
+					case "bad base signature", "bad cached base signature":
 						d.BaseSignatureEd25519 = ""
 					case "bad patch signature":
 						d.SignatureEd25519 = ""
@@ -146,12 +176,24 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 						d.PatchSize--
 					case "wrong target size":
 						d.TargetSize++
-					case "invalid full signature":
+					case "invalid target signature":
 						sig = ""
-					case "legacy":
+					case "wrong identity":
+						token += "mismatch"
+					case "missing format":
+						format = ""
+					case "unsupported format":
+						format = "GTD2"
+					case "missing metadata":
+						d = nil
+					case "insecure base URL":
+						d.BaseUrl = "http://insecure.invalid/base"
+						d.BaseSignatureEd25519 = sign(d.BaseUrl, d.BaseSha256)
+					case "stripped format and metadata", "full":
+						format = ""
 						d = nil
 					}
-					if err := json.NewEncoder(w).Encode(api.InstallerUpdateResponse{Delta: d, DownloadToken: u + "/full", DownloadUrl: u + "/full", SignatureEd25519: sig, UpdateAvailable: true, LatestVersion: "2.0", ChecksumSha256: digest(target)}); err != nil {
+					if err := json.NewEncoder(w).Encode(api.InstallerUpdateResponse{Format: format, Delta: d, DownloadToken: token, DownloadUrl: identity, SignatureEd25519: sig, UpdateAvailable: true, LatestVersion: "2.0", ChecksumSha256: digest(target)}); err != nil {
 						t.Error(err)
 					}
 					return
@@ -167,16 +209,16 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 					}
 					w.Write(base)
 				case "/patch":
-					if tc.name == "bad patch" || tc.name == "broken fallback" {
+					if tc.name == "redirected patch" {
+						http.Redirect(w, r, "/full", http.StatusFound)
+						return
+					}
+					if tc.name == "bad patch" {
 						w.Write(make([]byte, len(patch)))
 						return
 					}
 					w.Write(patch)
 				case "/full":
-					if tc.name == "broken fallback" {
-						w.Write(base)
-						return
-					}
 					w.Write(target)
 				default:
 					http.NotFound(w, r)
@@ -190,6 +232,9 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 			err = PerformUpdate(dest, false)
 			if (err != nil) != tc.reject {
 				t.Fatalf("update err %v, reject %v", err, tc.reject)
+			}
+			if (tc.name == "upgrade required" || tc.name == "unsupported format") && !errors.Is(err, api.ErrInstallerUpgradeRequired) {
+				t.Fatalf("expected upgrade error: %v", err)
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -207,10 +252,10 @@ func TestDeltaUpdateWithSignedDownloads(t *testing.T) {
 				t.Fatalf("installed %q: %v", installed, readErr)
 			}
 			expected := digest(base)
-			if tc.name == "legacy" {
+			if tc.name == "full" {
 				expected = digest(target)
 			}
-			if tc.name != "bad base" && tc.name != "bad base signature" {
+			if tc.name != "no user cache" {
 				if err := deltacache.Verify(cache, expected); err != nil {
 					t.Fatalf("retained anchor: %v", err)
 				}

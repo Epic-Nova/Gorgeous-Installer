@@ -14,6 +14,7 @@ type GUIApp struct {
 	config             *config.Config
 	ProjectPath        string
 	IntegrationArchive string
+	ExpectedSHA256     string
 }
 
 // NewGUIApp creates a new GUI app instance.

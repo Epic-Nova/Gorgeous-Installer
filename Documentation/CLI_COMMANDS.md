@@ -31,6 +31,8 @@ Flags can appear before or after a positional project. For example, `gorgeous-in
 - `--action <action>`: Defines the installation action. Valid options are `install`, `update`, or `reinstall`.
 - `--source-dir <path>`: Use a custom local source directory containing plugin files to install instead of the embedded payloads.
 - `--install-zip <path>`: Apply a local plugin-update ZIP to the specified project and explicitly selected `--target-plugin`. This is separate from installer binary self-updates.
+- `prepare-update --allow-network --target-plugin <name> --output <absolute-path-to-payload.zip>` prepares a signed editor update in an empty staging directory. Core sends a single JSON object through stdin with `DownloadUrl`, `DownloadToken`, `LatestVersion`, `ChecksumSha256` and `SignatureEd25519`, then closes the pipe. Keep tokens and signed URLs out of arguments and logs. An optional `--api-origin` sets the HTTPS origin used to resolve one-time tokens. Only exit code zero indicates a verified ZIP ready for installation.
+- `--expected-sha256 <64 hex digits>` binds `--install-zip` to an independently verified release digest. Both CLI and GUI wait for the editor to exit and hash the same open archive they extract. This flag is required for Publisher hybrid updates with `config.json` and `packs/`. Explicit offline `UpdateInstructions.json` archives can still be applied without it.
 - `--recompile-only`: Skip extracting files and exclusively run UnrealBuildTool to compile the plugin binaries for the project.
 - `--verify-compatibility`: Opens the GUI mode to resolve binary offset mismatches and initiate a plugin recompile if necessary.
 - `--regenerate-project`: Opens the project-file regeneration/recompile workflow.

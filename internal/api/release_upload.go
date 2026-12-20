@@ -273,7 +273,7 @@ func postPublisherRequest(ctx context.Context, route string, input, output any, 
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	response, err := releaseClient(timeout).Do(request)
+	response, err := metadataClient(timeout).Do(request)
 	if err != nil {
 		return err
 	}
